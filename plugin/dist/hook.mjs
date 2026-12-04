@@ -897,7 +897,7 @@ function logDaemonLine(dataDir, line, now = /* @__PURE__ */ new Date(), echo = t
 }
 
 // src/hooks/version.ts
-var HOOK_VERSION = "0.7.2";
+var HOOK_VERSION = "0.7.3";
 
 // src/hooks/daemon/control.ts
 function isAlive(pid) {
