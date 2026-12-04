@@ -7,6 +7,47 @@ Code plugin is `jev`; the repository was renamed to jevwire after 0.3.0.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **The MCP server's watchdog can start the daemon after Node is upgraded under it.** It spawned
+  the daemon with `process.execPath`, the Node binary the MCP server itself started from. A
+  long-lived session outlives that file when a package manager replaces it (`brew upgrade node`
+  deletes the old Cellar directory), and from then on every spawn failed with an ENOENT that was
+  swallowed, every ten seconds, for as long as the session stayed open. The daemon is now spawned
+  with `process.execPath` only while that file exists, and otherwise with the first `node` on PATH,
+  and a spawn error is written to `daemon.log` and ends the wait at once instead of after the full
+  budget. This is why a session saw `Stop hook error: connect ECONNREFUSED 127.0.0.1:10522` on every
+  Stop for over a day while its MCP server kept running.
+- **The daemon no longer idles out under an open session.** Its idle timer counted hook requests
+  only, so a session left quiet for 30 minutes lost its daemon, and its next Stop hook met a refused
+  connection. Each MCP server now posts `POST /v1/heartbeat` (key-authorized) every minute, which
+  resets the idle timer, and the 60 s grace after the last `SessionEnd` waits for any MCP server
+  still beating. Heartbeats expire after three minutes, and a registered session on its own keeps
+  nothing alive, so a session whose `SessionEnd` never arrived cannot keep the daemon resident.
+- **The watchdog restarts the daemon however it left, and backs off from a crash loop.** It probes
+  `/v1/health` every ten seconds and starts a new daemon whenever nothing healthy answers, whatever
+  the state file says. Restart attempts that follow each other within ten minutes wait 5 s, 10 s,
+  20 s and so on up to 5 minutes, and every attempt is logged to `daemon.log` with its reason: the
+  previous daemon's recorded stop reason, or a pid that died while the state file still said
+  `running`.
+- **Why the daemon stopped is recorded.** The reason (`idle: …`, `the last session ended …`,
+  `SIGTERM`, `uncaught exception: …` with its stack in the log) goes to `daemon.log` and to a new
+  `stop_reason` field in `daemon.json`, and `/jev:daemon status` prints it. `daemon.log` is now
+  appended to and truncated only past 1 MB: every spawn used to truncate it, so a failing spawn
+  every ten seconds left an empty log and erased the previous daemon's last words.
+- **`/jev:daemon status` says what its counters cover.** They are per daemon run and start at zero
+  at every launch, and `restarts` counts launches, not crashes; the report now says both, and adds
+  MCP heartbeats and the number of MCP servers beating.
+
+### Changed
+
+- **The hooks' description no longer says a missing daemon fails open "in silence".** It fails open,
+  so nothing is blocked, but Claude Code shows the refused connection as a hook error, on Stop in
+  particular. `hooks.json`, the README, `/jev:daemon` and the `restart` message now say so, and say
+  what keeps it from happening.
+
 ## [0.7.2] — 2026-11-12
 
 ### Security

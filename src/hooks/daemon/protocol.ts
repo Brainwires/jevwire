@@ -29,8 +29,31 @@ export const PROTOCOL = 1;
 /** Largest hook payload accepted. A tool result can be big; 4 MB is not. */
 export const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
-/** No request for this long and the daemon exits rather than sit resident. */
+/**
+ * No hook, session request or MCP heartbeat for this long and the daemon exits
+ * rather than sit resident.
+ */
 export const DEFAULT_IDLE_MS = 30 * 60 * 1000;
+
+/**
+ * How often each MCP server tells the daemon its session is still there.
+ *
+ * A session can sit with no hook traffic for longer than the idle window (the
+ * user went to lunch), and a daemon that idled out under it would turn the
+ * session's next Stop into a connection error. The heartbeat is what lets the
+ * idle timer tell "nobody is here" from "somebody is here and quiet".
+ */
+export const MCP_HEARTBEAT_MS = 60 * 1000;
+
+/**
+ * A heartbeat counts its client as live for this long. Three missed beats, so
+ * one slow beat does not end a session, and a session whose MCP server is gone
+ * (its SessionEnd never arrived) stops counting within minutes.
+ */
+export const HEARTBEAT_TTL_MS = 3 * MCP_HEARTBEAT_MS;
+
+/** `daemon.log` is appended to, and truncated once it passes this size. */
+export const LOG_MAX_BYTES = 1024 * 1024;
 
 /** After the last session ends, wait this long before exiting. */
 export const LAST_SESSION_GRACE_MS = 60 * 1000;

@@ -211,9 +211,15 @@ describe("coverage", () => {
   });
 
   it("promises a notice for a gate error only with the daemon up", () => {
-    // Without a daemon, Claude Code drops a refused http hook without a word
-    // and nothing here can change that; the description must not claim more.
-    expect(manifest.description).toContain("fail open in silence");
     expect(manifest.description).toContain("says so to you at most once every ten minutes");
+  });
+
+  it("does not claim a refused connection is silent", () => {
+    // It is not: Claude Code shows ECONNREFUSED as a hook error on Stop, which
+    // is how the 0.7.2 idle-out under an open session was noticed. The
+    // description says what happens and what keeps it from happening.
+    expect(manifest.description).not.toContain("in silence");
+    expect(manifest.description).toContain("ECONNREFUSED");
+    expect(manifest.description).toContain("heartbeat");
   });
 });

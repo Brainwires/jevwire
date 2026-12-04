@@ -306,14 +306,30 @@ handlers from the same bundle, and the test suite drives one table of inputs thr
 the bytes match.
 
 **It starts itself and heals itself.** `SessionStart` starts it, or replaces it when a plugin update
-changed the bundle underneath it, and a watchdog in jev's MCP server re-checks every ten seconds. If
-it is not there, the hooks fail open in silence: Claude Code treats a refused connection as a
-non-blocking error, so nothing is blocked and nothing is said. Two sessions share one daemon. It exits
-after 30 minutes with no hooks to serve, or a minute after the last session ends.
+changed the bundle underneath it, and a watchdog in jev's MCP server probes its port every ten
+seconds and starts a new one when nothing healthy answers, whatever the reason it left: an idle exit,
+a crash, a kill. A daemon that keeps dying is restarted after 5 s, then 10 s, 20 s and so on up to
+5 minutes between attempts, and every restart is written to `daemon.log` with the reason. The same MCP
+server sends the daemon a heartbeat every minute while the session is open, so the daemon does not
+idle out under a session that has simply gone quiet.
+
+If the daemon is not there anyway, the hooks fail open, so nothing is blocked, but they are not
+silent: Claude Code shows the refused connection (`ECONNREFUSED`) as a hook error, on Stop in
+particular. The watchdog and the heartbeat are what keep that from happening.
+
+Two sessions share one daemon. It exits after 30 minutes with no hook, session request or MCP
+heartbeat, which means 30 minutes after the last open session's MCP server went away, or a minute
+after the last session ends if no other session's MCP server is still beating. A session whose
+`SessionEnd` never arrived does not keep it resident: its heartbeats stop when its MCP server does.
+Why it stopped (`idle`, a signal, or an uncaught exception with its stack) is in `daemon.log` and in
+`/jev:daemon status`. `daemon.log` is appended to across restarts and truncated once it passes 1 MB.
 
 `/jev:status` has a **Daemon** section, and `/jev:daemon [status|stop|restart]` is the direct
-control. Both report: up or down, pid, version, protocol, uptime, sessions registered, hooks served by
-event, Jev calls versus memo hits, timeouts, restarts, and whether something else is on the port.
+control. Both report: up or down (and, when down, why it stopped), pid, version, protocol, uptime,
+sessions registered, MCP servers beating, hooks served by event, Jev calls versus memo hits, timeouts,
+MCP heartbeats, restarts, and whether something else is on the port. The counters cover the current
+(or last) daemon's run only; each launch starts them at zero. `restarts` counts launches in the data
+directory, whatever the cause, so a large number after weeks of idle exits and restarts is normal.
 `/jev:daemon stop` and `restart` run through the Bash tool, and stopping the daemon silences the
 http hooks until the watchdog's next pass, so since 0.7 they are a code-rule trip
 (`jev-self-disable`): under the default `pattern_trips: ask` you will be asked to approve your own
@@ -364,7 +380,7 @@ environment fallback for hand-wired use.
 | `confidence_threshold` | number, 0.5–0.99 | `0.85` | The bar a Choice answer's `confidence` has to clear. A separate setting because `confidence` is a peakedness statistic over the options, not the probability of a binary event. Only `route_prompts` uses it | `JEV_CONFIDENCE_THRESHOLD` |
 | `model` | string | `jev-1.13.0` | The versioned model id the hooks and the MCP server send. Pinned; set `jev-latest` to follow releases, and read *Alias-move risk* below first | `JEV_MODEL` |
 | `daemon_port` | number, 0–65535 | `10522` | Loopback port for the daemon. Moving it also means editing the URLs in the plugin's `hooks/hooks.json`, because a hook URL cannot read an environment variable | `JEV_DAEMON_PORT` |
-| `daemon_idle_ms` | number, 1 s–24 h | `1800000` | How long the daemon stays resident with no hook to serve | `JEV_DAEMON_IDLE_MS` |
+| `daemon_idle_ms` | number, 1 s–24 h | `1800000` | How long the daemon stays resident with no hook, session request or MCP heartbeat | `JEV_DAEMON_IDLE_MS` |
 
 Environment-only, no plugin setting: `JEV_DAEMON_DISABLE=1` stops `SessionStart` starting a daemon at
 all, and `JEV_HOOKS_DISABLE=1` turns every hook off.

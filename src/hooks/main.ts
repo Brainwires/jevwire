@@ -156,7 +156,8 @@ async function runDaemonCtl(action: string, config: HookConfig, now: number): Pr
         "A fresh one is not started from here: this command runs through the Bash tool, whose process may be\n" +
         "sandboxed, and a daemon that inherited that sandbox could not read the data directory. The MCP\n" +
         "server's watchdog starts a replacement within ten seconds, and the next session start does too.\n" +
-        "Nothing is broken in the meantime: with no daemon the http hooks fail open and say nothing."
+        "Nothing is blocked in the meantime: with no daemon the http hooks fail open, though Claude Code may\n" +
+        "show a connection error (ECONNREFUSED) for a hook that runs before the replacement is up, on Stop in particular."
       );
     }
     default:

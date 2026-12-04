@@ -13,7 +13,11 @@
  *    non-blocking errors: the tool call proceeds. So every error path here is
  *    safe by construction, and the paths that could plausibly be a *hook*
  *    problem rather than a *request* problem answer `200 {}` — silence — rather
- *    than a status code that would land in a debug log for no reason.
+ *    than a status code that Claude Code would show as a hook error. Non-
+ *    blocking is not the same as silent, though: with the daemon down, Claude
+ *    Code shows the refused connection (`ECONNREFUSED`) as a hook error, at
+ *    least on Stop. Keeping the daemon up while a session is open — the MCP
+ *    watchdog and heartbeat, and `Liveness` — is what keeps that off screen.
  * 2. **Bounded time.** A handler races a 3.5 s wall clock, inside the 5 s
  *    declared in `hooks.json`, so Claude Code never has to cancel us.
  * 3. **The same answer as the command path.** The routes run `runEvent`, the
@@ -31,6 +35,7 @@ import { HANDLERS, runEvent, WALL_CLOCK_MS } from "../dispatch.js";
 import type { Deps } from "../types.js";
 import { HOOK_VERSION } from "../version.js";
 import { authMode, authorize, keyFingerprint } from "./auth.js";
+import { Liveness } from "./liveness.js";
 import { DEFAULT_IDLE_MS, LAST_SESSION_GRACE_MS, MAX_BODY_BYTES, PROTOCOL } from "./protocol.js";
 import { readSessionConfig, sessionConfigOf, type SessionRegistry } from "./registry.js";
 import { bundleIdentity, emptyCounters, type DaemonCounters } from "./state-file.js";
@@ -52,12 +57,14 @@ export interface DaemonOptions {
    * payload carries.
    */
   sessionKnown?: (sessionId: string) => boolean;
-  /** No requests for this long and the daemon asks to exit. */
+  /** No hook, session request or heartbeat for this long and the daemon asks to exit. */
   idleMs?: number;
   /** After the last session ends, wait this long before asking to exit. */
   lastSessionGraceMs?: number;
-  /** Called when a timer fires. The caller owns the shutdown. */
-  onExitRequested: () => void;
+  /** A heartbeat keeps its MCP client live for this long. */
+  heartbeatTtlMs?: number;
+  /** Called when a timer fires, with the reason for the log. The caller owns the shutdown. */
+  onExitRequested: (reason: string) => void;
   /** Handler deadline. Defaults to the shared 3.5 s wall clock. */
   wallClockMs?: number;
   /**
@@ -81,6 +88,7 @@ export interface DaemonHandle {
 }
 
 const HOOK_PREFIX = "/v1/hook/";
+const HEARTBEAT = "/v1/heartbeat";
 
 function bump(counters: DaemonCounters, key: Exclude<keyof DaemonCounters, "hooks">): void {
   counters[key] += 1;
@@ -135,6 +143,12 @@ function readBody(req: IncomingMessage, max: number): Promise<string | "too-larg
   });
 }
 
+/** The heartbeat's client label: `mcp:<pid>` from our MCP server, bounded either way. */
+function clientIdOf(parsed: Record<string, unknown>): string {
+  const raw = parsed.client;
+  return typeof raw === "string" && raw.trim() !== "" ? raw.trim().slice(0, 200) : "unknown";
+}
+
 function sessionIdOf(parsed: Record<string, unknown>): string {
   const raw = parsed.session_id;
   return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : "unknown";
@@ -144,46 +158,22 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
   const counters = emptyCounters();
   const bundle = bundleIdentity();
   const startedAt = Date.now();
-  const idleMs = options.idleMs ?? DEFAULT_IDLE_MS;
-  const graceMs = options.lastSessionGraceMs ?? LAST_SESSION_GRACE_MS;
   const wallClockMs = options.wallClockMs ?? WALL_CLOCK_MS;
 
-  let idleTimer: ReturnType<typeof setTimeout> | undefined;
-  let graceTimer: ReturnType<typeof setTimeout> | undefined;
-  let closing = false;
   /** Overwritten with the real port once the listener is up; `port: 0` needs it. */
   let handlePort = options.port;
 
-  const clearGrace = (): void => {
-    if (graceTimer !== undefined) {
-      clearTimeout(graceTimer);
-      graceTimer = undefined;
-    }
-  };
-
-  /**
-   * Reset the idle clock.
-   *
-   * Health probes deliberately do not: the MCP watchdog polls health every 10 s
-   * for as long as Claude Code is running, so counting it as activity would
-   * mean the idle timer never fires and "exits when nobody is using it" would
-   * be a comment rather than a behaviour.
-   */
-  const touch = (): void => {
-    if (closing || idleMs <= 0) return;
-    if (idleTimer !== undefined) clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => {
-      options.onExitRequested();
-    }, idleMs);
-  };
-
-  const armGrace = (): void => {
-    clearGrace();
-    if (closing || graceMs <= 0) return;
-    graceTimer = setTimeout(() => {
-      if (options.registry.count() === 0) options.onExitRequested();
-    }, graceMs);
-  };
+  // Health probes deliberately never reach `liveness`: the MCP watchdog polls
+  // health every 10 s for as long as Claude Code is running, so counting it as
+  // activity would mean the idle timer never fires. The heartbeat is the
+  // watchdog's way of saying "a session is open", and it is authenticated.
+  const liveness = new Liveness({
+    idleMs: options.idleMs ?? DEFAULT_IDLE_MS,
+    graceMs: options.lastSessionGraceMs ?? LAST_SESSION_GRACE_MS,
+    ...(options.heartbeatTtlMs !== undefined ? { heartbeatTtlMs: options.heartbeatTtlMs } : {}),
+    sessions: () => options.registry.count(),
+    onExit: (reason) => options.onExitRequested(reason),
+  });
 
   const health = (): Record<string, unknown> => ({
     // The marker `ensureDaemon` looks for: something else on this port will not
@@ -198,6 +188,8 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
     started_at: startedAt,
     uptime_ms: Date.now() - startedAt,
     sessions: options.registry.count(),
+    /** MCP servers that have sent a heartbeat within its TTL: open sessions, near enough. */
+    mcp_clients: liveness.liveClients(),
     auth: authMode(options.expectedKeys),
     // Identifies each key in `/jev:daemon status` without revealing it.
     key_fingerprints: options.expectedKeys.map(keyFingerprint),
@@ -226,7 +218,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
 
         // A hook route answers `200 {}` on every refusal because Claude Code
         // shows any non-2xx from an http hook to the user as a hook error, and
-        // this plugin fails open in silence. The counters keep the refusal
+        // a refusal is not worth one. The counters keep the refusal
         // countable, and the session routes keep their real status because
         // `/v1/session/start` uses a 401 to recognise a stale daemon.
         // The body is read before authorization because a hook's session id is a
@@ -249,7 +241,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
           refuse(404);
           return;
         }
-        if (!isHook && url !== "/v1/session/start" && url !== "/v1/session/end") {
+        if (!isHook && url !== "/v1/session/start" && url !== "/v1/session/end" && url !== HEARTBEAT) {
           refuse(404);
           return;
         }
@@ -302,7 +294,17 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         }
         if (bySession) bump(counters, "session_auth");
 
-        touch();
+        // ---------------------------------------------------------- heartbeat
+        // Key-authorized only: it carries no session id, and a 401 is how the
+        // MCP server learns this daemon holds a different key.
+        if (url === HEARTBEAT) {
+          liveness.heartbeat(clientIdOf(parsed));
+          bump(counters, "heartbeats");
+          respond(res, 200, {});
+          return;
+        }
+
+        liveness.activity();
 
         // ------------------------------------------------ session lifecycle
         if (url === "/v1/session/start") {
@@ -315,7 +317,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
               : options.depsFor(sessionId).config.dataDir;
           options.registry.start(sessionId, dataDir, config);
           bump(counters, "sessions_started");
-          clearGrace();
+          liveness.sessionStarted();
           respond(res, 200, {});
           return;
         }
@@ -323,7 +325,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         if (url === "/v1/session/end") {
           options.registry.end(sessionId);
           bump(counters, "sessions_ended");
-          if (options.registry.count() === 0) armGrace();
+          liveness.sessionEnded();
           respond(res, 200, {});
           return;
         }
@@ -350,7 +352,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         if (event === "SessionEnd") {
           options.registry.end(sessionId);
           bump(counters, "sessions_ended");
-          if (options.registry.count() === 0) armGrace();
+          liveness.sessionEnded();
         }
 
         respond(res, 200, output ?? {});
@@ -388,16 +390,14 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
     server.listen(options.port, "127.0.0.1");
   });
 
-  touch();
+  liveness.activity();
 
   return {
     port: handlePort,
     startedAt,
     stats: (): DaemonCounters => merge(counters, options.modelStats),
     close: async (): Promise<void> => {
-      closing = true;
-      if (idleTimer !== undefined) clearTimeout(idleTimer);
-      clearGrace();
+      liveness.close();
       await new Promise<void>((resolve) => {
         let settled = false;
         const done = (): void => {

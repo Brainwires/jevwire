@@ -26,14 +26,16 @@
  */
 
 import { spawn } from "node:child_process";
-import { closeSync } from "node:fs";
+import { closeSync, existsSync } from "node:fs";
 import { connect } from "node:net";
 import { request } from "node:http";
+import { delimiter, join } from "node:path";
 import type { Env } from "../config.js";
 import { LOCK_STALE_MS, PROBE_TIMEOUT_MS, PROTOCOL, WAIT_MS } from "./protocol.js";
 import {
   bundleIdentity,
   daemonLogPath,
+  logDaemonLine,
   markStopped,
   openLog,
   readDaemonState,
@@ -57,6 +59,8 @@ export interface Health {
   started_at: number;
   uptime_ms: number;
   sessions: number;
+  /** MCP servers whose heartbeat is current. Absent on a daemon from before 0.7.3. */
+  mcp_clients?: number;
   auth: string;
   /** Absent on a daemon from before 0.5.1. Fingerprints, never the keys. */
   key_fingerprints?: string[];
@@ -81,7 +85,7 @@ export interface EnsureOptions {
   bundlePath: string;
   /** Environment the daemon inherits. The caller decides what is in it. */
   env: Env;
-  /** Node to run it with. Defaults to the one making the call. */
+  /** Node to run it with. Defaults to `resolveNodePath(env)`. */
   nodePath?: string;
   /**
    * How long to wait for a port to free, or for a new daemon to answer.
@@ -221,14 +225,47 @@ async function waitForPortFree(port: number, budgetMs: number): Promise<boolean>
   return !(await portBusy(port, 100));
 }
 
-async function waitForHealth(port: number, budgetMs: number): Promise<Health | undefined> {
+async function waitForHealth(
+  port: number,
+  budgetMs: number,
+  gaveUp: () => boolean = () => false,
+): Promise<Health | undefined> {
   const deadline = Date.now() + budgetMs;
   for (;;) {
     const probe = await probeHealth(port, PROBE_TIMEOUT_MS);
     if (probe.kind === "jev") return probe.health;
-    if (Date.now() >= deadline) return undefined;
+    if (Date.now() >= deadline || gaveUp()) return undefined;
     await sleep(50);
   }
+}
+
+/**
+ * The Node binary to run the daemon with.
+ *
+ * The one making the call, if it still exists. In a hook it always does; in
+ * the MCP server, which lives as long as the Claude Code session, it may not:
+ * a package-manager upgrade (Homebrew's `brew upgrade node`, for one) deletes
+ * the old version's directory while the processes started from it keep
+ * running, so `process.execPath` names a file that is gone. Spawning it fails
+ * with ENOENT on every attempt — which is how, in 0.7.2, a watchdog ran every
+ * ten seconds for a day and a half without ever starting a daemon. Falling
+ * back to the first `node` on the caller's PATH is what a fresh hook would run
+ * anyway.
+ */
+export function resolveNodePath(
+  env: Env,
+  execPath: string = process.execPath,
+  exists: (path: string) => boolean = existsSync,
+): string {
+  if (execPath !== "" && exists(execPath)) return execPath;
+  const binary = process.platform === "win32" ? "node.exe" : "node";
+  for (const dir of (env.PATH ?? "").split(delimiter)) {
+    if (dir.trim() === "") continue;
+    const candidate = join(dir, binary);
+    if (exists(candidate)) return candidate;
+  }
+  // Let `spawn` search for it, and fail loudly in the log if it cannot.
+  return binary;
 }
 
 /**
@@ -267,6 +304,18 @@ export async function withLock<T>(dataDir: string, fn: () => Promise<T>, waitMs 
  * This function only waits for it.
  */
 async function spawnDaemon(options: EnsureOptions): Promise<boolean> {
+  const nodePath = options.nodePath ?? resolveNodePath(options.env);
+  if (options.nodePath === undefined && nodePath !== process.execPath) {
+    logDaemonLine(
+      options.dataDir,
+      `[jev] ${process.execPath} no longer exists (Node was upgraded under this process); starting the daemon with ${nodePath}`,
+      new Date(),
+      false,
+    );
+  }
+  // Set by the child's `error` event, which is how a missing binary or bundle
+  // shows up: asynchronously, after `spawn` has already returned.
+  let spawnError: string | undefined;
   const logFd = openLog(options.dataDir);
   try {
     const env: Record<string, string> = {};
@@ -276,19 +325,26 @@ async function spawnDaemon(options: EnsureOptions): Promise<boolean> {
     env.JEV_DAEMON_PORT = String(options.port);
     env.CLAUDE_PLUGIN_DATA = options.dataDir;
 
-    const child = spawn(
-      options.nodePath ?? process.execPath,
-      [options.bundlePath, "daemon", "--port", String(options.port)],
-      {
-        detached: true,
-        stdio: ["ignore", logFd === -1 ? "ignore" : logFd, logFd === -1 ? "ignore" : logFd],
-        windowsHide: true,
-        env,
-      },
-    );
-    child.on("error", () => undefined);
+    const child = spawn(nodePath, [options.bundlePath, "daemon", "--port", String(options.port)], {
+      detached: true,
+      stdio: ["ignore", logFd === -1 ? "ignore" : logFd, logFd === -1 ? "ignore" : logFd],
+      windowsHide: true,
+      env,
+    });
+    child.on("error", (error: Error) => {
+      // Never swallowed again: this is the line that would have explained a
+      // day and a half of ECONNREFUSED.
+      spawnError = error.message;
+      logDaemonLine(options.dataDir, `[jev] could not start the daemon: ${error.message}`, new Date(), false);
+    });
     child.unref();
-  } catch {
+  } catch (error) {
+    logDaemonLine(
+      options.dataDir,
+      `[jev] could not start the daemon: ${error instanceof Error ? error.message : String(error)}`,
+      new Date(),
+      false,
+    );
     return false;
   } finally {
     if (logFd !== -1) {
@@ -306,7 +362,7 @@ async function spawnDaemon(options: EnsureOptions): Promise<boolean> {
   // caller that asked for 0 has to read `daemon.json` rather than probe.
   if (options.port === 0) {
     const deadline = Date.now() + budget;
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && spawnError === undefined) {
       const state = readDaemonState(options.dataDir);
       if (state?.state === "running" && state.port > 0) return true;
       await sleep(50);
@@ -314,7 +370,7 @@ async function spawnDaemon(options: EnsureOptions): Promise<boolean> {
     return false;
   }
 
-  return (await waitForHealth(options.port, budget)) !== undefined;
+  return (await waitForHealth(options.port, budget, () => spawnError !== undefined)) !== undefined;
 }
 
 /** SIGTERM, then SIGKILL if the port is still held. */
@@ -542,4 +598,81 @@ export async function stopDaemon(dataDir: string, port: number, waitMs: number =
 /** Where the daemon's stderr goes, for `/jev:daemon status`. */
 export function logPathFor(dataDir: string): string {
   return daemonLogPath(dataDir);
+}
+
+export type HeartbeatResult = "ok" | "unauthorized" | "down" | "error";
+
+/**
+ * The credentials an MCP server can present: the plugin option (which the
+ * manifest also passes as `JEV_PLUGIN_API_KEY`) as the bearer, the shell's key
+ * as `X-Jev-Env-Key` — the same two headers the http hooks send. A value that
+ * still contains `${` is an unsubstituted manifest placeholder, not a key.
+ */
+export function heartbeatHeaders(env: Env): Record<string, string> {
+  const usable = (raw: string | undefined): string | undefined => {
+    const value = raw?.trim();
+    return value === undefined || value === "" || value.includes("${") ? undefined : value;
+  };
+  const bearer = usable(env.CLAUDE_PLUGIN_OPTION_API_KEY) ?? usable(env.JEV_PLUGIN_API_KEY);
+  const shell = usable(env.TYPESAFE_API_KEY);
+  return {
+    "content-type": "application/json",
+    "x-jev-protocol": String(PROTOCOL),
+    ...(bearer !== undefined ? { authorization: `Bearer ${bearer}` } : {}),
+    ...(shell !== undefined ? { "x-jev-env-key": shell } : {}),
+  };
+}
+
+/**
+ * `POST /v1/heartbeat`: "the session this MCP server belongs to is still open".
+ *
+ * Resets the daemon's idle clock, and keeps it from exiting after the last
+ * SessionEnd while this client is still beating. Same hard deadline and same
+ * `node:http` reasoning as `probeHealth`. Never throws.
+ */
+export function postHeartbeat(
+  port: number,
+  env: Env,
+  client: string,
+  timeoutMs: number = PROBE_TIMEOUT_MS * 3,
+): Promise<HeartbeatResult> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: HeartbeatResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const body = JSON.stringify({ client, pid: process.pid });
+    const req = request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/v1/heartbeat",
+        method: "POST",
+        timeout: timeoutMs,
+        headers: { ...heartbeatHeaders(env), "content-length": Buffer.byteLength(body) },
+      },
+      (res) => {
+        res.resume();
+        res.on("end", () =>
+          finish(res.statusCode === 200 ? "ok" : res.statusCode === 401 ? "unauthorized" : "error"),
+        );
+        res.on("error", () => finish("error"));
+      },
+    );
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish("error");
+    }, timeoutMs + 50);
+    req.on("timeout", () => {
+      req.destroy();
+      finish("error");
+    });
+    req.on("error", (error: NodeJS.ErrnoException) => {
+      finish(error.code === "ECONNREFUSED" || error.code === "ECONNRESET" ? "down" : "error");
+    });
+    req.end(body);
+  });
 }

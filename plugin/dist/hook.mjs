@@ -466,6 +466,9 @@ var DEFAULT_PORT = 10522;
 var PROTOCOL = 1;
 var MAX_BODY_BYTES = 4 * 1024 * 1024;
 var DEFAULT_IDLE_MS = 30 * 60 * 1e3;
+var MCP_HEARTBEAT_MS = 60 * 1e3;
+var HEARTBEAT_TTL_MS = 3 * MCP_HEARTBEAT_MS;
+var LOG_MAX_BYTES = 1024 * 1024;
 var LAST_SESSION_GRACE_MS = 60 * 1e3;
 var HEARTBEAT_MS = 15 * 1e3;
 var LOCK_STALE_MS = 30 * 1e3;
@@ -712,12 +715,23 @@ function authorize(headers, expectedKeys) {
 
 // src/hooks/daemon/control.ts
 import { spawn } from "node:child_process";
-import { closeSync as closeSync2 } from "node:fs";
+import { closeSync as closeSync2, existsSync } from "node:fs";
 import { connect } from "node:net";
 import { request } from "node:http";
+import { delimiter, join as join3 } from "node:path";
 
 // src/hooks/daemon/state-file.ts
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync
+} from "node:fs";
 import { statSync } from "node:fs";
 import { join as join2 } from "node:path";
 function emptyCounters() {
@@ -736,7 +750,8 @@ function emptyCounters() {
     bad_request: 0,
     oversize: 0,
     deadline_overruns: 0,
-    errors: 0
+    errors: 0,
+    heartbeats: 0
   };
 }
 function daemonStatePath(dataDir) {
@@ -797,7 +812,8 @@ function readDaemonState(dataDir) {
       updated_at: typeof value.updated_at === "number" ? value.updated_at : 0,
       state: runState === "running" || runState === "stopped" || runState === "port-conflict" ? runState : "stopped",
       counters: readCounters(value.counters),
-      restarts: typeof value.restarts === "number" && value.restarts >= 0 ? Math.floor(value.restarts) : 0
+      restarts: typeof value.restarts === "number" && value.restarts >= 0 ? Math.floor(value.restarts) : 0,
+      ...typeof value.stop_reason === "string" && value.stop_reason.trim() !== "" ? { stop_reason: value.stop_reason.slice(0, 500) } : {}
     };
   }, void 0);
 }
@@ -857,9 +873,27 @@ function tryAcquireLock(dataDir, now, isAlive2, staleMs) {
 function releaseLock(dataDir) {
   safe(() => unlinkSync(daemonLockPath(dataDir)), void 0);
 }
-function openLog(dataDir) {
+function openLog(dataDir, maxBytes = LOG_MAX_BYTES) {
   safe(() => mkdirSync(dataDir, { recursive: true }), void 0);
-  return safe(() => openSync(daemonLogPath(dataDir), "w"), -1);
+  const path = daemonLogPath(dataDir);
+  const size = safe(() => statSync(path).size, 0);
+  return safe(() => openSync(path, size > maxBytes ? "w" : "a"), -1);
+}
+function stderrIsLog(path) {
+  return safe(() => {
+    const err = fstatSync(2);
+    const log = statSync(path);
+    return err.dev === log.dev && err.ino === log.ino;
+  }, false);
+}
+function logDaemonLine(dataDir, line, now = /* @__PURE__ */ new Date(), echo = true) {
+  const text = `${now.toISOString()} ${line}
+`;
+  const path = daemonLogPath(dataDir);
+  safe(() => mkdirSync(dataDir, { recursive: true }), void 0);
+  const toStderr = echo && !stderrIsLog(path);
+  safe(() => appendFileSync(path, text, "utf8"), void 0);
+  if (toStderr) safe(() => process.stderr.write(text), void 0);
 }
 
 // src/hooks/version.ts
@@ -958,14 +992,24 @@ async function waitForPortFree(port, budgetMs) {
   }
   return !await portBusy(port, 100);
 }
-async function waitForHealth(port, budgetMs) {
+async function waitForHealth(port, budgetMs, gaveUp = () => false) {
   const deadline = Date.now() + budgetMs;
   for (; ; ) {
     const probe = await probeHealth(port, PROBE_TIMEOUT_MS);
     if (probe.kind === "jev") return probe.health;
-    if (Date.now() >= deadline) return void 0;
+    if (Date.now() >= deadline || gaveUp()) return void 0;
     await sleep(50);
   }
+}
+function resolveNodePath(env, execPath = process.execPath, exists = existsSync) {
+  if (execPath !== "" && exists(execPath)) return execPath;
+  const binary = process.platform === "win32" ? "node.exe" : "node";
+  for (const dir of (env.PATH ?? "").split(delimiter)) {
+    if (dir.trim() === "") continue;
+    const candidate = join3(dir, binary);
+    if (exists(candidate)) return candidate;
+  }
+  return binary;
 }
 async function withLock(dataDir, fn, waitMs = WAIT_MS + 500) {
   const deadline = Date.now() + waitMs;
@@ -982,6 +1026,16 @@ async function withLock(dataDir, fn, waitMs = WAIT_MS + 500) {
   }
 }
 async function spawnDaemon(options) {
+  const nodePath = options.nodePath ?? resolveNodePath(options.env);
+  if (options.nodePath === void 0 && nodePath !== process.execPath) {
+    logDaemonLine(
+      options.dataDir,
+      `[jev] ${process.execPath} no longer exists (Node was upgraded under this process); starting the daemon with ${nodePath}`,
+      /* @__PURE__ */ new Date(),
+      false
+    );
+  }
+  let spawnError;
   const logFd = openLog(options.dataDir);
   try {
     const env = {};
@@ -990,19 +1044,24 @@ async function spawnDaemon(options) {
     }
     env.JEV_DAEMON_PORT = String(options.port);
     env.CLAUDE_PLUGIN_DATA = options.dataDir;
-    const child = spawn(
-      options.nodePath ?? process.execPath,
-      [options.bundlePath, "daemon", "--port", String(options.port)],
-      {
-        detached: true,
-        stdio: ["ignore", logFd === -1 ? "ignore" : logFd, logFd === -1 ? "ignore" : logFd],
-        windowsHide: true,
-        env
-      }
-    );
-    child.on("error", () => void 0);
+    const child = spawn(nodePath, [options.bundlePath, "daemon", "--port", String(options.port)], {
+      detached: true,
+      stdio: ["ignore", logFd === -1 ? "ignore" : logFd, logFd === -1 ? "ignore" : logFd],
+      windowsHide: true,
+      env
+    });
+    child.on("error", (error) => {
+      spawnError = error.message;
+      logDaemonLine(options.dataDir, `[jev] could not start the daemon: ${error.message}`, /* @__PURE__ */ new Date(), false);
+    });
     child.unref();
-  } catch {
+  } catch (error) {
+    logDaemonLine(
+      options.dataDir,
+      `[jev] could not start the daemon: ${error instanceof Error ? error.message : String(error)}`,
+      /* @__PURE__ */ new Date(),
+      false
+    );
     return false;
   } finally {
     if (logFd !== -1) {
@@ -1015,14 +1074,14 @@ async function spawnDaemon(options) {
   const budget = options.waitMs ?? WAIT_MS;
   if (options.port === 0) {
     const deadline = Date.now() + budget;
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && spawnError === void 0) {
       const state = readDaemonState(options.dataDir);
       if (state?.state === "running" && state.port > 0) return true;
       await sleep(50);
     }
     return false;
   }
-  return await waitForHealth(options.port, budget) !== void 0;
+  return await waitForHealth(options.port, budget, () => spawnError !== void 0) !== void 0;
 }
 async function terminate(pid, port, budgetMs = WAIT_MS) {
   try {
@@ -1306,9 +1365,9 @@ var LimitedModel = class {
 
 // src/hooks/store.ts
 import {
-  appendFileSync,
+  appendFileSync as appendFileSync2,
   cpSync,
-  existsSync,
+  existsSync as existsSync2,
   mkdirSync as mkdirSync2,
   readdirSync,
   readFileSync as readFileSync2,
@@ -1317,7 +1376,7 @@ import {
   unlinkSync as unlinkSync2,
   writeFileSync as writeFileSync2
 } from "node:fs";
-import { basename, dirname, join as join3 } from "node:path";
+import { basename, dirname, join as join4 } from "node:path";
 
 // src/hooks/tripwire.ts
 import { createHash as createHash3 } from "node:crypto";
@@ -1714,14 +1773,14 @@ function scanBash(command) {
           index += 1;
         }
         while (command[index] === " " || command[index] === "	") index += 1;
-        let delimiter = "";
+        let delimiter2 = "";
         let quoted = false;
         const quote = command[index];
         if (quote === "'" || quote === '"') {
           quoted = true;
           index += 1;
           while (index < command.length && command[index] !== quote) {
-            delimiter += command[index];
+            delimiter2 += command[index];
             index += 1;
           }
           index += 1;
@@ -1731,12 +1790,12 @@ function scanBash(command) {
             index += 1;
           }
           while (index < command.length && /[A-Za-z0-9_.-]/.test(command[index])) {
-            delimiter += command[index];
+            delimiter2 += command[index];
             index += 1;
           }
         }
-        if (delimiter === "") features.unbalanced = true;
-        else pendingHeredocs.push({ delimiter, quoted, dashed, segment: segments.length });
+        if (delimiter2 === "") features.unbalanced = true;
+        else pendingHeredocs.push({ delimiter: delimiter2, quoted, dashed, segment: segments.length });
         continue;
       }
       if (command[index + 1] === "<") features.heredoc = true;
@@ -2112,9 +2171,9 @@ function substitutionBodies(text, heredoc = false) {
     if (!heredoc && !inDouble && c === "<" && text[i + 1] === "<" && text[i + 2] !== "<") {
       const open = /^<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\?([A-Za-z0-9_.-]+))/.exec(text.slice(i));
       if (open !== null) {
-        const delimiter = open[2] ?? open[3] ?? open[4] ?? "";
+        const delimiter2 = open[2] ?? open[3] ?? open[4] ?? "";
         const quoted = open[2] !== void 0 || open[3] !== void 0 || open[0].includes("\\");
-        pending.push({ delimiter, quoted, dashed: open[1] === "-" });
+        pending.push({ delimiter: delimiter2, quoted, dashed: open[1] === "-" });
         i += open[0].length;
         continue;
       }
@@ -3211,8 +3270,8 @@ function verificationPolicy(claimsVerified, ledger, auto, now) {
   if (!claims) return { block: false, logOnly: false, reasons: [] };
   const last = ledger.last;
   if (last !== void 0 && !last.ok) {
-    const minutes = Math.max(0, Math.round((now - last.ts) / 6e4));
-    const ago = minutes === 0 ? "less than a minute ago" : `${minutes} min ago`;
+    const minutes2 = Math.max(0, Math.round((now - last.ts) / 6e4));
+    const ago = minutes2 === 0 ? "less than a minute ago" : `${minutes2} min ago`;
     return {
       block: true,
       logOnly: false,
@@ -3376,14 +3435,14 @@ var LEGACY_DATA_DIR_NAMES = { "jev-brainwires-jevwire": "jev-brainwires-jev" };
 function migrateLegacyDataDir(dir) {
   const legacyName = LEGACY_DATA_DIR_NAMES[basename(dir)];
   if (legacyName === void 0) return false;
-  const legacy = join3(dirname(dir), legacyName);
-  if (!existsSync(join3(legacy, "decisions.jsonl"))) return false;
-  if (existsSync(join3(dir, "decisions.jsonl"))) return false;
+  const legacy = join4(dirname(dir), legacyName);
+  if (!existsSync2(join4(legacy, "decisions.jsonl"))) return false;
+  if (existsSync2(join4(dir, "decisions.jsonl"))) return false;
   return safe2(() => {
     mkdirSync2(dir, { recursive: true });
     for (const entry of ["decisions.jsonl", "decisions.1.jsonl", "sessions", "last-prune"]) {
-      const from = join3(legacy, entry);
-      if (existsSync(from)) cpSync(from, join3(dir, entry), { recursive: true, errorOnExist: false, force: false });
+      const from = join4(legacy, entry);
+      if (existsSync2(from)) cpSync(from, join4(dir, entry), { recursive: true, errorOnExist: false, force: false });
     }
     return true;
   }, false);
@@ -3395,19 +3454,19 @@ var Store = class {
     migrateLegacyDataDir(dir);
   }
   ensureDir(sub) {
-    const target = sub === void 0 ? this.dir : join3(this.dir, sub);
+    const target = sub === void 0 ? this.dir : join4(this.dir, sub);
     safe2(() => mkdirSync2(target, { recursive: true }), void 0);
     return target;
   }
   sessionPath(sessionId) {
-    return join3(this.dir, "sessions", `${safeSessionId(sessionId)}.json`);
+    return join4(this.dir, "sessions", `${safeSessionId(sessionId)}.json`);
   }
   get logPath() {
-    return join3(this.dir, "decisions.jsonl");
+    return join4(this.dir, "decisions.jsonl");
   }
   /** The `/jev:off` fallback when a command cannot learn the session id. */
   get globalDisablePath() {
-    return join3(this.dir, "disabled");
+    return join4(this.dir, "disabled");
   }
   readSession(sessionId) {
     return safe2(() => {
@@ -3476,7 +3535,7 @@ var Store = class {
   }
   /** Session-scoped or global `/jev:off`. */
   isDisabled(sessionId) {
-    if (safe2(() => existsSync(this.globalDisablePath), false)) return true;
+    if (safe2(() => existsSync2(this.globalDisablePath), false)) return true;
     return this.readSession(sessionId).disabled === true;
   }
   setDisabled(sessionId, disabled) {
@@ -3661,15 +3720,15 @@ var Store = class {
     safe2(() => {
       const size = safe2(() => statSync2(this.logPath).size, 0);
       if (size >= LOG_ROTATE_BYTES) {
-        safe2(() => renameSync2(this.logPath, join3(this.dir, "decisions.1.jsonl")), void 0);
+        safe2(() => renameSync2(this.logPath, join4(this.dir, "decisions.1.jsonl")), void 0);
       }
-      appendFileSync(this.logPath, `${JSON.stringify(record)}
+      appendFileSync2(this.logPath, `${JSON.stringify(record)}
 `, "utf8");
     }, void 0);
   }
   /** Read the log back, newest last. Malformed lines are skipped. */
   readLog() {
-    const files = [join3(this.dir, "decisions.1.jsonl"), this.logPath];
+    const files = [join4(this.dir, "decisions.1.jsonl"), this.logPath];
     const out = [];
     for (const file of files) {
       const raw = safe2(() => readFileSync2(file, "utf8"), "");
@@ -3686,17 +3745,17 @@ var Store = class {
    * UserPromptSubmit, which is the one hook with time to spare.
    */
   pruneSessions(now = Date.now()) {
-    const marker = join3(this.dir, "last-prune");
+    const marker = join4(this.dir, "last-prune");
     const last = safe2(() => Number(readFileSync2(marker, "utf8").trim()), 0);
     if (Number.isFinite(last) && now - last < PRUNE_INTERVAL_MS) return 0;
     this.ensureDir();
     safe2(() => writeFileSync2(marker, String(now), "utf8"), void 0);
-    const dir = join3(this.dir, "sessions");
+    const dir = join4(this.dir, "sessions");
     const names = safe2(() => readdirSync(dir), []);
     let removed = 0;
     for (const name of names) {
       if (!name.endsWith(".json")) continue;
-      const path = join3(dir, name);
+      const path = join4(dir, name);
       const mtime = safe2(() => statSync2(path).mtimeMs, now);
       if (now - mtime > SESSION_TTL_MS) {
         safe2(() => unlinkSync2(path), void 0);
@@ -4804,11 +4863,11 @@ function gateOutcome(input) {
 
 // src/hooks/conventions.ts
 import { statSync as statSync4 } from "node:fs";
-import { join as join4 } from "node:path";
+import { join as join5 } from "node:path";
 
 // src/hooks/workspace.ts
 import { execFile } from "node:child_process";
-import { existsSync as existsSync2, readFileSync as readFileSync3, realpathSync, statSync as statSync3 } from "node:fs";
+import { existsSync as existsSync3, readFileSync as readFileSync3, realpathSync, statSync as statSync3 } from "node:fs";
 import { isAbsolute as isAbsolute2, resolve as resolve2, sep as sep2 } from "node:path";
 import { promisify } from "node:util";
 var run = promisify(execFile);
@@ -4845,7 +4904,7 @@ function projectFileExists(cwd, rel) {
   if (!ok) return "refused";
   if (isSensitivePath(abs)) return "refused";
   try {
-    return existsSync2(abs) && statSync3(abs).isFile() ? "yes" : "no";
+    return existsSync3(abs) && statSync3(abs).isFile() ? "yes" : "no";
   } catch {
     return "no";
   }
@@ -4973,7 +5032,7 @@ function extractConventions(text, max = MAX_CONVENTIONS) {
 }
 var cache = /* @__PURE__ */ new Map();
 function mtimeKey(cwd) {
-  const paths = [join4(cwd, "CLAUDE.md"), join4(cwd, ".claude", "CLAUDE.md")];
+  const paths = [join5(cwd, "CLAUDE.md"), join5(cwd, ".claude", "CLAUDE.md")];
   const key = paths.map((path) => {
     try {
       return String(statSync4(path).mtimeMs);
@@ -5664,14 +5723,14 @@ function withInertMessages(command) {
   QUOTED_HEREDOC_OPEN.lastIndex = 0;
   for (let m = QUOTED_HEREDOC_OPEN.exec(command); m !== null; m = QUOTED_HEREDOC_OPEN.exec(command)) {
     if (!unquotedAtEnd(out + command.slice(from, m.index))) return void 0;
-    const delimiter = m[2];
+    const delimiter2 = m[2];
     const bodyStart = m.index + m[0].length;
     let lineStart = bodyStart;
     let bodyEnd = -1;
     while (lineStart <= command.length) {
       const newline = command.indexOf("\n", lineStart);
       const lineEnd = newline === -1 ? command.length : newline;
-      if (command.slice(lineStart, lineEnd) === delimiter) {
+      if (command.slice(lineStart, lineEnd) === delimiter2) {
         bodyEnd = lineEnd;
         break;
       }
@@ -7368,8 +7427,96 @@ async function runEvent(event, raw, deps) {
   return handler(input, deps);
 }
 
+// src/hooks/daemon/liveness.ts
+function minutes(ms) {
+  if (ms % 6e4 === 0) return `${ms / 6e4}m`;
+  if (ms % 1e3 === 0) return `${ms / 1e3}s`;
+  return `${ms}ms`;
+}
+var Liveness = class {
+  options;
+  ttl;
+  now;
+  clients = /* @__PURE__ */ new Map();
+  idleTimer;
+  graceTimer;
+  closed = false;
+  constructor(options) {
+    this.options = options;
+    this.ttl = options.heartbeatTtlMs ?? HEARTBEAT_TTL_MS;
+    this.now = options.now ?? (() => Date.now());
+  }
+  /** A hook or a session request arrived. Restarts the idle clock. */
+  activity() {
+    if (this.closed || this.options.idleMs <= 0) return;
+    if (this.idleTimer !== void 0) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = void 0;
+      if (this.closed) return;
+      this.options.onExit(
+        `idle: no hook, session request or MCP heartbeat for ${minutes(this.options.idleMs)}`
+      );
+    }, this.options.idleMs);
+  }
+  /** An MCP server says its session is still open. */
+  heartbeat(clientId) {
+    if (this.closed) return;
+    this.clients.set(clientId, this.now());
+    this.activity();
+  }
+  /** Clients that have beaten within the TTL. Forgets the rest. */
+  liveClients() {
+    const cutoff = this.now() - this.ttl;
+    for (const [id, seen] of this.clients) {
+      if (seen < cutoff) this.clients.delete(id);
+    }
+    return this.clients.size;
+  }
+  sessionStarted() {
+    this.clearGrace();
+    this.activity();
+  }
+  /**
+   * A session ended. When it was the last, wait out the grace period and exit
+   * — unless an MCP server is still beating, which means a session the
+   * registry does not know about (one that started under a previous daemon) is
+   * still open. Then check again after another grace period, so the exit comes
+   * once that client's heartbeats have expired rather than 30 minutes later.
+   */
+  sessionEnded() {
+    this.activity();
+    if (this.options.sessions() === 0) this.armGrace();
+  }
+  close() {
+    this.closed = true;
+    if (this.idleTimer !== void 0) clearTimeout(this.idleTimer);
+    this.idleTimer = void 0;
+    this.clearGrace();
+  }
+  clearGrace() {
+    if (this.graceTimer !== void 0) {
+      clearTimeout(this.graceTimer);
+      this.graceTimer = void 0;
+    }
+  }
+  armGrace() {
+    this.clearGrace();
+    if (this.closed || this.options.graceMs <= 0) return;
+    this.graceTimer = setTimeout(() => {
+      this.graceTimer = void 0;
+      if (this.closed || this.options.sessions() !== 0) return;
+      if (this.liveClients() > 0) {
+        this.armGrace();
+        return;
+      }
+      this.options.onExit(`the last session ended ${minutes(this.options.graceMs)} ago`);
+    }, this.options.graceMs);
+  }
+};
+
 // src/hooks/daemon/server.ts
 var HOOK_PREFIX = "/v1/hook/";
+var HEARTBEAT = "/v1/heartbeat";
 function bump(counters, key) {
   counters[key] += 1;
 }
@@ -7411,6 +7558,10 @@ function readBody(req, max) {
     req.on("aborted", () => finish(""));
   });
 }
+function clientIdOf(parsed) {
+  const raw = parsed.client;
+  return typeof raw === "string" && raw.trim() !== "" ? raw.trim().slice(0, 200) : "unknown";
+}
 function sessionIdOf(parsed) {
   const raw = parsed.session_id;
   return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : "unknown";
@@ -7419,33 +7570,15 @@ async function startDaemon(options) {
   const counters = emptyCounters();
   const bundle = bundleIdentity();
   const startedAt = Date.now();
-  const idleMs = options.idleMs ?? DEFAULT_IDLE_MS;
-  const graceMs = options.lastSessionGraceMs ?? LAST_SESSION_GRACE_MS;
   const wallClockMs = options.wallClockMs ?? WALL_CLOCK_MS;
-  let idleTimer;
-  let graceTimer;
-  let closing = false;
   let handlePort = options.port;
-  const clearGrace = () => {
-    if (graceTimer !== void 0) {
-      clearTimeout(graceTimer);
-      graceTimer = void 0;
-    }
-  };
-  const touch = () => {
-    if (closing || idleMs <= 0) return;
-    if (idleTimer !== void 0) clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => {
-      options.onExitRequested();
-    }, idleMs);
-  };
-  const armGrace = () => {
-    clearGrace();
-    if (closing || graceMs <= 0) return;
-    graceTimer = setTimeout(() => {
-      if (options.registry.count() === 0) options.onExitRequested();
-    }, graceMs);
-  };
+  const liveness = new Liveness({
+    idleMs: options.idleMs ?? DEFAULT_IDLE_MS,
+    graceMs: options.lastSessionGraceMs ?? LAST_SESSION_GRACE_MS,
+    ...options.heartbeatTtlMs !== void 0 ? { heartbeatTtlMs: options.heartbeatTtlMs } : {},
+    sessions: () => options.registry.count(),
+    onExit: (reason) => options.onExitRequested(reason)
+  });
   const health = () => ({
     // The marker `ensureDaemon` looks for: something else on this port will not
     // have it, and that is the difference between "replace" and "conflict".
@@ -7459,6 +7592,8 @@ async function startDaemon(options) {
     started_at: startedAt,
     uptime_ms: Date.now() - startedAt,
     sessions: options.registry.count(),
+    /** MCP servers that have sent a heartbeat within its TTL: open sessions, near enough. */
+    mcp_clients: liveness.liveClients(),
     auth: authMode(options.expectedKeys),
     // Identifies each key in `/jev:daemon status` without revealing it.
     key_fingerprints: options.expectedKeys.map(keyFingerprint),
@@ -7493,7 +7628,7 @@ async function startDaemon(options) {
           refuse(404);
           return;
         }
-        if (!isHook && url !== "/v1/session/start" && url !== "/v1/session/end") {
+        if (!isHook && url !== "/v1/session/start" && url !== "/v1/session/end" && url !== HEARTBEAT) {
           refuse(404);
           return;
         }
@@ -7529,7 +7664,13 @@ async function startDaemon(options) {
           return;
         }
         if (bySession) bump(counters, "session_auth");
-        touch();
+        if (url === HEARTBEAT) {
+          liveness.heartbeat(clientIdOf(parsed));
+          bump(counters, "heartbeats");
+          respond(res, 200, {});
+          return;
+        }
+        liveness.activity();
         if (url === "/v1/session/start") {
           const fallback = sessionConfigOf(options.depsFor(sessionId).config);
           const config = readSessionConfig(parsed.config, fallback) ?? fallback;
@@ -7537,14 +7678,14 @@ async function startDaemon(options) {
           const dataDir = typeof dataDirRaw === "string" && dataDirRaw.trim() !== "" ? dataDirRaw.trim() : options.depsFor(sessionId).config.dataDir;
           options.registry.start(sessionId, dataDir, config);
           bump(counters, "sessions_started");
-          clearGrace();
+          liveness.sessionStarted();
           respond(res, 200, {});
           return;
         }
         if (url === "/v1/session/end") {
           options.registry.end(sessionId);
           bump(counters, "sessions_ended");
-          if (options.registry.count() === 0) armGrace();
+          liveness.sessionEnded();
           respond(res, 200, {});
           return;
         }
@@ -7559,7 +7700,7 @@ async function startDaemon(options) {
         if (event === "SessionEnd") {
           options.registry.end(sessionId);
           bump(counters, "sessions_ended");
-          if (options.registry.count() === 0) armGrace();
+          liveness.sessionEnded();
         }
         respond(res, 200, output ?? {});
       } catch {
@@ -7589,15 +7730,13 @@ async function startDaemon(options) {
     server.once("listening", onListening);
     server.listen(options.port, "127.0.0.1");
   });
-  touch();
+  liveness.activity();
   return {
     port: handlePort,
     startedAt,
     stats: () => merge(counters, options.modelStats),
     close: async () => {
-      closing = true;
-      if (idleTimer !== void 0) clearTimeout(idleTimer);
-      clearGrace();
+      liveness.close();
       await new Promise((resolve3) => {
         let settled = false;
         const done = () => {
@@ -7695,7 +7834,11 @@ function makeDepsFor(config, model, registry) {
   const sessionKnown = (sessionId) => registry.get(sessionId) !== void 0 || readSessionConfig(storeFor(config.dataDir).readSession(sessionId).config, own) !== void 0;
   return { depsFor, sessionKnown };
 }
-function stateFrom(config, handle, counters, restarts, run2) {
+function describeError(error) {
+  if (error instanceof Error) return error.stack ?? `${error.name}: ${error.message}`;
+  return String(error);
+}
+function stateFrom(config, handle, counters, restarts, run2, stopReason) {
   const bundle = bundleIdentity();
   return {
     pid: process.pid,
@@ -7709,7 +7852,8 @@ function stateFrom(config, handle, counters, restarts, run2) {
     updated_at: Date.now(),
     state: run2,
     counters,
-    restarts
+    restarts,
+    ...stopReason !== void 0 ? { stop_reason: stopReason } : {}
   };
 }
 function modelStatsOf(memo) {
@@ -7724,6 +7868,27 @@ function modelStatsOf(memo) {
     };
   };
 }
+function createShutdown(deps) {
+  let stopping;
+  return (reason) => {
+    if (stopping !== void 0) return stopping;
+    deps.beforeClose?.();
+    deps.log(`stopping (${reason})`);
+    stopping = (async () => {
+      const handle = deps.handle();
+      if (handle !== void 0) {
+        await Promise.race([
+          handle.close(),
+          new Promise((resolve3) => setTimeout(resolve3, deps.drainMs ?? DRAIN_MS))
+        ]);
+        deps.writeStopped(handle, reason);
+      }
+      deps.log(`stopped (${reason})`);
+      deps.exit();
+    })();
+    return stopping;
+  };
+}
 async function runDaemon(argv, env) {
   const config = loadHookConfig(env);
   const port = parsePort(argv) ?? config.daemonPort;
@@ -7733,23 +7898,18 @@ async function runDaemon(argv, env) {
   const modelStats = modelStatsOf(memo);
   const registry = new SessionRegistry();
   const { depsFor, sessionKnown } = makeDepsFor(config, model, registry);
-  let stopping = false;
   let handle;
   let heartbeat;
-  const shutdown = (reason) => {
-    if (stopping) return;
-    stopping = true;
-    if (heartbeat !== void 0) clearInterval(heartbeat);
-    void (async () => {
-      if (handle !== void 0) {
-        await Promise.race([handle.close(), new Promise((resolve3) => setTimeout(resolve3, DRAIN_MS))]);
-        writeDaemonState(config.dataDir, stateFrom(config, handle, handle.stats(), restarts, "stopped"));
-      }
-      process.stderr.write(`[jev-daemon] stopped (${reason})
-`);
-      process.exit(0);
-    })();
-  };
+  const log = (line) => logDaemonLine(config.dataDir, `[jev-daemon] ${line}`);
+  const shutdown = createShutdown({
+    log,
+    handle: () => handle,
+    beforeClose: () => {
+      if (heartbeat !== void 0) clearInterval(heartbeat);
+    },
+    writeStopped: (live2, reason) => writeDaemonState(config.dataDir, stateFrom(config, live2, live2.stats(), restarts, "stopped", reason)),
+    exit: () => process.exit(0)
+  });
   const keys = expectedKeysFrom(env);
   try {
     handle = await startDaemon({
@@ -7759,7 +7919,7 @@ async function runDaemon(argv, env) {
       registry,
       sessionKnown,
       idleMs: config.daemonIdleMs,
-      onExitRequested: () => shutdown("idle"),
+      onExitRequested: (reason) => void shutdown(reason),
       ...modelStats !== void 0 ? { modelStats } : {}
     });
   } catch (error) {
@@ -7777,10 +7937,10 @@ async function runDaemon(argv, env) {
       updated_at: Date.now(),
       state: code === "EADDRINUSE" ? "port-conflict" : "stopped",
       counters: emptyCounters(),
-      restarts
+      restarts,
+      stop_reason: `cannot listen on 127.0.0.1:${port}: ${String(code ?? error)}`
     });
-    process.stderr.write(`[jev-daemon] cannot listen on 127.0.0.1:${port}: ${String(code ?? error)}
-`);
+    log(`cannot listen on 127.0.0.1:${port}: ${String(code ?? error)}`);
     process.exit(0);
   }
   const live = handle;
@@ -7789,20 +7949,17 @@ async function runDaemon(argv, env) {
     writeDaemonState(config.dataDir, stateFrom(config, live, live.stats(), restarts, "running"));
   }, HEARTBEAT_MS);
   heartbeat.unref();
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("uncaughtException", (error) => {
-    process.stderr.write(`[jev-daemon] uncaught: ${String(error)}
-`);
-    shutdown("uncaught");
+    log(`uncaught exception: ${describeError(error)}`);
+    void shutdown(`uncaught exception: ${error instanceof Error ? error.message : String(error)}`);
   });
   process.on("unhandledRejection", (reason) => {
-    process.stderr.write(`[jev-daemon] unhandled rejection: ${String(reason)}
-`);
+    log(`unhandled rejection: ${describeError(reason)}`);
   });
-  process.stderr.write(
-    `[jev-daemon] v${HOOK_VERSION} protocol ${PROTOCOL} listening on 127.0.0.1:${live.port}, data ${config.dataDir}, auth ${keys.length === 0 ? "none" : `${keys.length} key${keys.length === 1 ? "" : "s"}`}, restarts ${restarts}
-`
+  log(
+    `v${HOOK_VERSION} protocol ${PROTOCOL} listening on 127.0.0.1:${live.port}, pid ${process.pid}, data ${config.dataDir}, auth ${keys.length === 0 ? "none" : `${keys.length} key${keys.length === 1 ? "" : "s"}`}, launch ${restarts}, idle after ${config.daemonIdleMs} ms with no hook or MCP heartbeat`
   );
 }
 
@@ -7860,10 +8017,10 @@ function duration(raw) {
   const ms = Math.max(0, raw);
   const seconds = Math.floor(ms / 1e3);
   if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
-  const hours = Math.floor(minutes / 60);
-  return `${hours}h ${minutes % 60}m`;
+  const minutes2 = Math.floor(seconds / 60);
+  if (minutes2 < 60) return `${minutes2}m ${seconds % 60}s`;
+  const hours = Math.floor(minutes2 / 60);
+  return `${hours}h ${minutes2 % 60}m`;
 }
 function daemonReport(config, view, now = Date.now()) {
   const lines = ["Daemon", `  port: 127.0.0.1:${config.daemonPort}   protocol: ${PROTOCOL}`];
@@ -7873,7 +8030,7 @@ function daemonReport(config, view, now = Date.now()) {
     lines.push(
       `  status: up, answering on this shell's loopback`,
       `  pid ${health.pid}, version ${health.version}, protocol ${health.protocol}, up ${duration(health.uptime_ms)}`,
-      `  sessions registered: ${health.sessions}   auth: ${health.auth}${health.auth === "none" ? " (no API key configured anywhere: unauthenticated, and nothing to spend)" : ""}${fingerprints !== void 0 && fingerprints.length > 0 ? ` (fingerprints ${fingerprints.join(", ")})` : ""}`
+      `  sessions registered: ${health.sessions}${health.mcp_clients !== void 0 ? `   MCP servers beating: ${health.mcp_clients}` : ""}   auth: ${health.auth}${health.auth === "none" ? " (no API key configured anywhere: unauthenticated, and nothing to spend)" : ""}${fingerprints !== void 0 && fingerprints.length > 0 ? ` (fingerprints ${fingerprints.join(", ")})` : ""}`
     );
     if (health.protocol !== PROTOCOL) {
       lines.push(
@@ -7889,7 +8046,11 @@ function daemonReport(config, view, now = Date.now()) {
       "  nothing is blocked. Free the port and restart the session."
     );
   } else if (state.state === "stopped") {
-    lines.push(`  status: down \u2014 stopped ${duration(now - state.updated_at)} ago (pid ${state.pid} was its last).`);
+    lines.push(
+      `  status: down \u2014 stopped ${duration(now - state.updated_at)} ago (pid ${state.pid} was its last)${state.stop_reason !== void 0 ? `, reason: ${state.stop_reason}` : ""}.`,
+      "  While a session is open, jev's MCP server restarts it within about ten seconds; if it stays down,",
+      "  the log below says why."
+    );
   } else if (view.alive) {
     lines.push(
       `  status: the state file says running and pid ${state.pid} is alive, but it is not reachable from this shell.`,
@@ -7905,7 +8066,7 @@ function daemonReport(config, view, now = Date.now()) {
   }
   if (state !== void 0) {
     lines.push(
-      `  state file: ${state.state}, version ${state.version}, restarts ${state.restarts}`,
+      `  state file: ${state.state}, version ${state.version}, restarts ${state.restarts} (daemon launches in this data directory, whatever the cause: not a crash count)`,
       `  bundle: ${state.bundle_path === "" ? "(unknown)" : state.bundle_path}`
     );
   }
@@ -7913,9 +8074,10 @@ function daemonReport(config, view, now = Date.now()) {
   if (counters !== void 0) {
     const hooks = Object.entries(counters.hooks).sort((a, b) => b[1] - a[1]);
     lines.push(
+      `  counters below cover this daemon's run only${state !== void 0 && state.started_at > 0 ? `, which began ${duration(now - state.started_at)} ago` : ""}; every launch starts them at zero.`,
       `  hooks served: ${hooks.length === 0 ? "(none yet)" : hooks.map(([event, n]) => `${event} ${n}`).join(", ")}`,
       `  jev calls: ${counters.jev_calls}   memo hits: ${counters.memo_hits}   timeouts: ${counters.jev_timeouts}   errors: ${counters.jev_errors}`,
-      `  sessions: ${counters.sessions_started} started, ${counters.sessions_ended} ended   deadline overruns: ${counters.deadline_overruns}`,
+      `  sessions: ${counters.sessions_started} started, ${counters.sessions_ended} ended   MCP heartbeats: ${counters.heartbeats}   deadline overruns: ${counters.deadline_overruns}`,
       `  rejected: ${counters.unauthorized} unauthorized, ${counters.protocol_mismatch} wrong protocol, ${counters.unknown_event} unknown event, ${counters.bad_request} unparseable, ${counters.oversize} oversize`,
       ...counters.session_auth > 0 ? [
         `  served by session id: ${counters.session_auth} (headers carried no key this daemon holds; the body named a known session)`
@@ -8460,7 +8622,8 @@ ${after}`;
 A fresh one is not started from here: this command runs through the Bash tool, whose process may be
 sandboxed, and a daemon that inherited that sandbox could not read the data directory. The MCP
 server's watchdog starts a replacement within ten seconds, and the next session start does too.
-Nothing is broken in the meantime: with no daemon the http hooks fail open and say nothing.`;
+Nothing is blocked in the meantime: with no daemon the http hooks fail open, though Claude Code may
+show a connection error (ECONNREFUSED) for a hook that runs before the replacement is up, on Stop in particular.`;
     }
     default:
       return "usage: /jev:daemon status | stop | restart";

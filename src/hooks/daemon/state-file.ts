@@ -3,7 +3,11 @@
  *
  * `daemon.json`  — what is running, rewritten every 15 s and once on exit.
  * `daemon.lock`  — an `O_EXCL` file so two SessionStarts cannot both spawn.
- * `daemon.log`   — the daemon's stderr, truncated when it starts.
+ * `daemon.log`   — the daemon's stderr plus the lines it and the MCP watchdog
+ *                  write there themselves (start, stop and its reason, each
+ *                  restart and why). Appended to, and truncated only once it
+ *                  passes `LOG_MAX_BYTES`, so the line that says why the last
+ *                  daemon stopped survives the next spawn.
  *
  * Disk stays the source of truth, deliberately. `/jev:status` runs through the
  * Bash tool, which on some setups cannot open a loopback socket at all, and a
@@ -15,10 +19,20 @@
  * its heartbeat still has hooks to serve.
  */
 
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { PROTOCOL } from "./protocol.js";
+import { LOG_MAX_BYTES, PROTOCOL } from "./protocol.js";
 
 export type DaemonRunState = "running" | "stopped" | "port-conflict";
 
@@ -50,6 +64,8 @@ export interface DaemonCounters {
   deadline_overruns: number;
   /** Exceptions the request handler caught and answered 500 for. */
   errors: number;
+  /** Authorized `/v1/heartbeat` posts from MCP servers. */
+  heartbeats: number;
 }
 
 export function emptyCounters(): DaemonCounters {
@@ -69,6 +85,7 @@ export function emptyCounters(): DaemonCounters {
     oversize: 0,
     deadline_overruns: 0,
     errors: 0,
+    heartbeats: 0,
   };
 }
 
@@ -91,6 +108,12 @@ export interface DaemonState {
    * is what makes "restarts" in `/jev:status` mean something.
    */
   restarts: number;
+  /**
+   * Why the daemon stopped, written with `state: "stopped"`: `idle …`,
+   * `SIGTERM`, `uncaught exception: …`. Absent while running, and on a state
+   * file from before 0.7.3.
+   */
+  stop_reason?: string;
 }
 
 export function daemonStatePath(dataDir: string): string {
@@ -167,6 +190,9 @@ export function readDaemonState(dataDir: string): DaemonState | undefined {
           : "stopped",
       counters: readCounters(value.counters),
       restarts: typeof value.restarts === "number" && value.restarts >= 0 ? Math.floor(value.restarts) : 0,
+      ...(typeof value.stop_reason === "string" && value.stop_reason.trim() !== ""
+        ? { stop_reason: value.stop_reason.slice(0, 500) }
+        : {}),
     } satisfies DaemonState;
   }, undefined);
 }
@@ -251,8 +277,47 @@ export function releaseLock(dataDir: string): void {
   safe(() => unlinkSync(daemonLockPath(dataDir)), undefined);
 }
 
-/** Open `daemon.log` for writing, truncating it. Returns -1 if it cannot. */
-export function openLog(dataDir: string): number {
+/**
+ * Open `daemon.log` for appending. Returns -1 if it cannot.
+ *
+ * Appending rather than truncating is the point. Until 0.7.3 every spawn
+ * truncated the log, so the line saying why the previous daemon stopped was
+ * erased by the very attempt to replace it — and a spawn that failed on every
+ * watchdog pass left an empty file behind, which is what the log looked like
+ * on the one occasion anyone needed it. A log over `LOG_MAX_BYTES` is still
+ * truncated, so it cannot grow without bound.
+ */
+export function openLog(dataDir: string, maxBytes: number = LOG_MAX_BYTES): number {
   safe(() => mkdirSync(dataDir, { recursive: true }), undefined);
-  return safe(() => openSync(daemonLogPath(dataDir), "w"), -1);
+  const path = daemonLogPath(dataDir);
+  const size = safe(() => statSync(path).size, 0);
+  return safe(() => openSync(path, size > maxBytes ? "w" : "a"), -1);
+}
+
+/** True when this process's stderr already is `daemon.log`, as it is for a spawned daemon. */
+function stderrIsLog(path: string): boolean {
+  return safe(() => {
+    const err = fstatSync(2);
+    const log = statSync(path);
+    return err.dev === log.dev && err.ino === log.ino;
+  }, false);
+}
+
+/**
+ * Write one timestamped line to `daemon.log`, and to stderr when stderr is
+ * somewhere else.
+ *
+ * A daemon spawned by `ensureDaemon` has its stderr pointed at the log, so for
+ * it a plain stderr write would do. One started by hand, or by a harness that
+ * kept stderr, would leave the log empty, and the log is where `/jev:daemon
+ * status` sends people. `echo: false` keeps it out of stderr altogether, for
+ * the MCP server, whose stderr belongs to Claude Code. Never throws.
+ */
+export function logDaemonLine(dataDir: string, line: string, now: Date = new Date(), echo = true): void {
+  const text = `${now.toISOString()} ${line}\n`;
+  const path = daemonLogPath(dataDir);
+  safe(() => mkdirSync(dataDir, { recursive: true }), undefined);
+  const toStderr = echo && !stderrIsLog(path);
+  safe(() => appendFileSync(path, text, "utf8"), undefined);
+  if (toStderr) safe(() => process.stderr.write(text), undefined);
 }

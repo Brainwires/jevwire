@@ -29,6 +29,7 @@ import { startDaemon, type DaemonHandle } from "./server.js";
 import {
   bundleIdentity,
   emptyCounters,
+  logDaemonLine,
   readDaemonState,
   writeDaemonState,
   type DaemonCounters,
@@ -137,12 +138,19 @@ export function makeDepsFor(
   return { depsFor, sessionKnown };
 }
 
+/** An error as one log entry: its stack when it has one, which is the part worth having. */
+export function describeError(error: unknown): string {
+  if (error instanceof Error) return error.stack ?? `${error.name}: ${error.message}`;
+  return String(error);
+}
+
 function stateFrom(
   config: HookConfig,
   handle: DaemonHandle,
   counters: DaemonCounters,
   restarts: number,
   run: DaemonState["state"],
+  stopReason?: string,
 ): DaemonState {
   const bundle = bundleIdentity();
   return {
@@ -158,6 +166,7 @@ function stateFrom(
     state: run,
     counters,
     restarts,
+    ...(stopReason !== undefined ? { stop_reason: stopReason } : {}),
   };
 }
 
@@ -183,6 +192,50 @@ function modelStatsOf(memo: MemoizedModel | undefined): (() => Partial<DaemonCou
   };
 }
 
+export interface ShutdownDeps {
+  log: (line: string) => void;
+  /** The running server, once there is one. */
+  handle: () => DaemonHandle | undefined;
+  /** Stop the state-file heartbeat before anything else. */
+  beforeClose?: () => void;
+  writeStopped: (handle: DaemonHandle, reason: string) => void;
+  exit: () => void;
+  drainMs?: number;
+}
+
+/**
+ * The daemon's one way out, whatever the cause.
+ *
+ * It says why in both places anyone will look: `daemon.log` and the state
+ * file's `stop_reason`, which `/jev:daemon status` prints and the MCP watchdog
+ * quotes when it starts the replacement. Until 0.7.3 the reason went to stderr
+ * alone. Runs once; a second signal during the drain is ignored. Returns the
+ * promise of the drain for the tests; the process callers ignore it.
+ */
+export function createShutdown(deps: ShutdownDeps): (reason: string) => Promise<void> {
+  let stopping: Promise<void> | undefined;
+  return (reason: string): Promise<void> => {
+    if (stopping !== undefined) return stopping;
+    deps.beforeClose?.();
+    deps.log(`stopping (${reason})`);
+    stopping = (async (): Promise<void> => {
+      const handle = deps.handle();
+      if (handle !== undefined) {
+        // `close()` stops the listener first, so a replacement can bind the
+        // port while this one is still finishing what it started.
+        await Promise.race([
+          handle.close(),
+          new Promise((resolve) => setTimeout(resolve, deps.drainMs ?? DRAIN_MS)),
+        ]);
+        deps.writeStopped(handle, reason);
+      }
+      deps.log(`stopped (${reason})`);
+      deps.exit();
+    })();
+    return stopping;
+  };
+}
+
 export async function runDaemon(argv: readonly string[], env: Env): Promise<void> {
   const config = loadHookConfig(env);
   const port = parsePort(argv) ?? config.daemonPort;
@@ -194,25 +247,21 @@ export async function runDaemon(argv: readonly string[], env: Env): Promise<void
   const registry = new SessionRegistry();
   const { depsFor, sessionKnown } = makeDepsFor(config, model, registry);
 
-  let stopping = false;
   let handle: DaemonHandle | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
 
-  const shutdown = (reason: string): void => {
-    if (stopping) return;
-    stopping = true;
-    if (heartbeat !== undefined) clearInterval(heartbeat);
-    void (async (): Promise<void> => {
-      if (handle !== undefined) {
-        // `close()` stops the listener first, so a replacement can bind the
-        // port while this one is still finishing what it started.
-        await Promise.race([handle.close(), new Promise((resolve) => setTimeout(resolve, DRAIN_MS))]);
-        writeDaemonState(config.dataDir, stateFrom(config, handle, handle.stats(), restarts, "stopped"));
-      }
-      process.stderr.write(`[jev-daemon] stopped (${reason})\n`);
-      process.exit(0);
-    })();
-  };
+  const log = (line: string): void => logDaemonLine(config.dataDir, `[jev-daemon] ${line}`);
+
+  const shutdown = createShutdown({
+    log,
+    handle: () => handle,
+    beforeClose: () => {
+      if (heartbeat !== undefined) clearInterval(heartbeat);
+    },
+    writeStopped: (live, reason) =>
+      writeDaemonState(config.dataDir, stateFrom(config, live, live.stats(), restarts, "stopped", reason)),
+    exit: () => process.exit(0),
+  });
 
   // Every key the environment holds, not only the one `loadHookConfig` picked:
   // the hooks interpolate both the plugin option and the shell's key.
@@ -225,7 +274,7 @@ export async function runDaemon(argv: readonly string[], env: Env): Promise<void
       registry,
       sessionKnown,
       idleMs: config.daemonIdleMs,
-      onExitRequested: () => shutdown("idle"),
+      onExitRequested: (reason) => void shutdown(reason),
       ...(modelStats !== undefined ? { modelStats } : {}),
     });
   } catch (error) {
@@ -247,8 +296,9 @@ export async function runDaemon(argv: readonly string[], env: Env): Promise<void
       state: code === "EADDRINUSE" ? "port-conflict" : "stopped",
       counters: emptyCounters(),
       restarts,
+      stop_reason: `cannot listen on 127.0.0.1:${port}: ${String(code ?? error)}`,
     });
-    process.stderr.write(`[jev-daemon] cannot listen on 127.0.0.1:${port}: ${String(code ?? error)}\n`);
+    log(`cannot listen on 127.0.0.1:${port}: ${String(code ?? error)}`);
     process.exit(0);
   }
 
@@ -262,21 +312,21 @@ export async function runDaemon(argv: readonly string[], env: Env): Promise<void
   // keeps this process alive, and it should be the only thing that does.
   heartbeat.unref();
 
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
   // A crash in a detached process with nobody watching is still better spent
   // writing `stopped` than leaving a state file that claims to be running.
   process.on("uncaughtException", (error) => {
-    process.stderr.write(`[jev-daemon] uncaught: ${String(error)}\n`);
-    shutdown("uncaught");
+    log(`uncaught exception: ${describeError(error)}`);
+    void shutdown(`uncaught exception: ${error instanceof Error ? error.message : String(error)}`);
   });
   process.on("unhandledRejection", (reason) => {
-    process.stderr.write(`[jev-daemon] unhandled rejection: ${String(reason)}\n`);
+    log(`unhandled rejection: ${describeError(reason)}`);
   });
 
-  process.stderr.write(
-    `[jev-daemon] v${HOOK_VERSION} protocol ${PROTOCOL} listening on 127.0.0.1:${live.port}, ` +
+  log(
+    `v${HOOK_VERSION} protocol ${PROTOCOL} listening on 127.0.0.1:${live.port}, pid ${process.pid}, ` +
       `data ${config.dataDir}, auth ${keys.length === 0 ? "none" : `${keys.length} key${keys.length === 1 ? "" : "s"}`}, ` +
-      `restarts ${restarts}\n`,
+      `launch ${restarts}, idle after ${config.daemonIdleMs} ms with no hook or MCP heartbeat`,
   );
 }

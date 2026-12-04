@@ -268,10 +268,14 @@ handlers cannot drift between the two transports.
   over sha256 digests. An empty `Bearer ` is *absent*, not wrong: the spike showed
   `CLAUDE_PLUGIN_OPTION_API_KEY` interpolating to the empty string when the option is unset. No key
   configured anywhere → unauthenticated, stated as `auth: "none"` in health.
-- **Lifetime.** Idle 30 min with no hook request (health probes deliberately do not count, or the
-  MCP watchdog's polling would keep it alive forever); 60 s grace after the last session ends;
-  SIGTERM closes the listener first so a replacement can bind, drains ≤ 3.5 s, writes
-  `state: "stopped"`, exits 0.
+- **Lifetime.** `src/hooks/daemon/liveness.ts`. Idle 30 min with no hook request, session request
+  or MCP heartbeat (`POST /v1/heartbeat`, key-authorized, every 60 s from each MCP server; health
+  probes deliberately do not count, or the watchdog's polling would keep it alive with no session
+  open). A heartbeat keeps its client live for 180 s; the session registry alone keeps nothing
+  alive, so a session whose SessionEnd never came cannot pin the daemon. 60 s grace after the last
+  session ends, re-checked while any MCP client is still live. SIGTERM closes the listener first so
+  a replacement can bind, drains ≤ 3.5 s, writes `state: "stopped"` with `stop_reason`, logs the
+  reason to `daemon.log`, exits 0.
 - **Per-session config.** `SessionStart` posts the snapshot (`SessionConfig` =
   `Omit<HookConfig, "apiKey"|"warnings"|"dataDir"|"disabled">`) and also writes it to the session
   file, so a daemon replaced mid-session reloads a session's settings from disk rather than judging
@@ -283,8 +287,9 @@ handlers cannot drift between the two transports.
   from its latency percentiles.
 - **State.** `daemon.json` (heartbeat every 15 s and once on exit, written by rename),
   `daemon.lock` (`O_EXCL`, `<pid> <ms>`, stale if the pid is dead or the file is > 30 s old),
-  `daemon.log` (stderr, truncated at start). Disk stays the source of truth: a `/jev:*` command runs
-  through the Bash tool, which may be sandboxed away from loopback sockets.
+  `daemon.log` (stderr plus timestamped lines from the daemon and the watchdog, appended, truncated
+  past 1 MB). Disk stays the source of truth: a `/jev:*` command runs through the Bash tool, which
+  may be sandboxed away from loopback sockets.
 - **`ensureDaemon()`** → `running | started | replaced | conflict | failed`. Probe (300 ms):
   answers as jev and same protocol and not an older `bundle_mtime` → `running`; answers as jev but
   stale → SIGTERM, wait ≤ 2 s for the port, SIGKILL, spawn, wait ≤ 2 s for health → `replaced`;
@@ -294,8 +299,14 @@ handlers cannot drift between the two transports.
   take the lock, re-probe under it, spawn → `started`. A stale pid file is ignored: the port is the
   authority, not a file. Never spawns from a Bash-tool process — `/jev:daemon restart` only stops.
 - **Watchdog.** `src/daemon-watchdog.ts`, started by the MCP server when the manifest sets
-  `JEV_PLUGIN_DAEMON=1`. `ensureDaemon` every 10 s, interval `unref`'d, runs never overlap, every
-  error swallowed and counted.
+  `JEV_PLUGIN_DAEMON=1`. Every 10 s it probes `/v1/health`; when nothing healthy answers it calls
+  `ensureDaemon`, whatever the state file says. Restart attempts within 10 min of each other back
+  off 5 s, 10 s, 20 s … 5 min; each one is logged to `daemon.log` with the reason (the previous
+  daemon's `stop_reason`, or a dead pid behind a `running` state file). It posts the heartbeat after
+  every start and once a minute. Interval `unref`'d, runs never overlap, every error swallowed and
+  counted, nothing written to the MCP server's stdout or stderr after its one startup line. The
+  daemon is spawned with `process.execPath` only while that file exists, else the first `node` on
+  PATH: a long-lived MCP server can outlive its Node binary (a Homebrew upgrade deletes it).
 
 ### hooks.json shape (0.4.0)
 `SessionStart`: command. `UserPromptSubmit`: an http entry **and** a command fallback

@@ -126,7 +126,9 @@ export function daemonReport(config: HookConfig, view: DaemonView, now: number =
     lines.push(
       `  status: up, answering on this shell's loopback`,
       `  pid ${health.pid}, version ${health.version}, protocol ${health.protocol}, up ${duration(health.uptime_ms)}`,
-      `  sessions registered: ${health.sessions}   auth: ${health.auth}${
+      `  sessions registered: ${health.sessions}${
+        health.mcp_clients !== undefined ? `   MCP servers beating: ${health.mcp_clients}` : ""
+      }   auth: ${health.auth}${
         health.auth === "none" ? " (no API key configured anywhere: unauthenticated, and nothing to spend)" : ""
       }${fingerprints !== undefined && fingerprints.length > 0 ? ` (fingerprints ${fingerprints.join(", ")})` : ""}`,
     );
@@ -144,7 +146,12 @@ export function daemonReport(config: HookConfig, view: DaemonView, now: number =
       "  nothing is blocked. Free the port and restart the session.",
     );
   } else if (state.state === "stopped") {
-    lines.push(`  status: down — stopped ${duration(now - state.updated_at)} ago (pid ${state.pid} was its last).`);
+    lines.push(
+      `  status: down — stopped ${duration(now - state.updated_at)} ago (pid ${state.pid} was its last)` +
+        `${state.stop_reason !== undefined ? `, reason: ${state.stop_reason}` : ""}.`,
+      "  While a session is open, jev's MCP server restarts it within about ten seconds; if it stays down,",
+      "  the log below says why.",
+    );
   } else if (view.alive) {
     // The honest version of the sandbox case.
     lines.push(
@@ -164,7 +171,8 @@ export function daemonReport(config: HookConfig, view: DaemonView, now: number =
 
   if (state !== undefined) {
     lines.push(
-      `  state file: ${state.state}, version ${state.version}, restarts ${state.restarts}`,
+      `  state file: ${state.state}, version ${state.version}, restarts ${state.restarts} ` +
+        "(daemon launches in this data directory, whatever the cause: not a crash count)",
       `  bundle: ${state.bundle_path === "" ? "(unknown)" : state.bundle_path}`,
     );
   }
@@ -175,11 +183,14 @@ export function daemonReport(config: HookConfig, view: DaemonView, now: number =
   if (counters !== undefined) {
     const hooks = Object.entries(counters.hooks).sort((a, b) => b[1] - a[1]);
     lines.push(
+      `  counters below cover this daemon's run only${
+        state !== undefined && state.started_at > 0 ? `, which began ${duration(now - state.started_at)} ago` : ""
+      }; every launch starts them at zero.`,
       `  hooks served: ${hooks.length === 0 ? "(none yet)" : hooks.map(([event, n]) => `${event} ${n}`).join(", ")}`,
       `  jev calls: ${counters.jev_calls}   memo hits: ${counters.memo_hits}   ` +
         `timeouts: ${counters.jev_timeouts}   errors: ${counters.jev_errors}`,
       `  sessions: ${counters.sessions_started} started, ${counters.sessions_ended} ended   ` +
-        `deadline overruns: ${counters.deadline_overruns}`,
+        `MCP heartbeats: ${counters.heartbeats}   deadline overruns: ${counters.deadline_overruns}`,
       `  rejected: ${counters.unauthorized} unauthorized, ${counters.protocol_mismatch} wrong protocol, ` +
         `${counters.unknown_event} unknown event, ${counters.bad_request} unparseable, ${counters.oversize} oversize`,
       ...(counters.session_auth > 0

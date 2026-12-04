@@ -43,7 +43,9 @@ async function main(): Promise<void> {
   // Only when the plugin manifest asked for it. Starting a hook daemon from a
   // plain `npx @brainwires/jevwire` would start a process with no hooks to serve.
   const watchdog = startDaemonWatchdog();
-  if (watchdog !== undefined) log("watching the hook daemon every 10 s (JEV_PLUGIN_DAEMON=1).");
+  if (watchdog !== undefined) {
+    log("watching the hook daemon every 10 s and sending it a heartbeat every 60 s (JEV_PLUGIN_DAEMON=1).");
+  }
 }
 
 main().catch((error: unknown) => {
