@@ -29663,7 +29663,7 @@ function logDaemonLine(dataDir, line, now = /* @__PURE__ */ new Date(), echo = t
 }
 
 // src/hooks/version.ts
-var HOOK_VERSION = "0.7.3";
+var HOOK_VERSION = "0.7.4";
 
 // src/hooks/daemon/control.ts
 function isAlive(pid) {
@@ -40404,7 +40404,7 @@ async function run7(model, input2, config2, signal) {
 
 // src/server.ts
 var SERVER_NAME = "jevwire";
-var SERVER_VERSION = "0.7.3";
+var SERVER_VERSION = "0.7.4";
 var ANNOTATIONS = { readOnlyHint: true, openWorldHint: true };
 function ok(output2) {
   return {

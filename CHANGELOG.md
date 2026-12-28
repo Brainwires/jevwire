@@ -7,6 +7,29 @@ Code plugin is `jev`; the repository was renamed to jevwire after 0.3.0.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.4] — 2026-12-28
+
+### Fixed
+
+- **Stop claim check no longer applies a removal verb to every file in the sentence ([#9](https://github.com/Brainwires/jevwire/issues/9)).**
+  `REMOVAL` was tested once per sentence, so a compound sentence that deleted one thing and updated
+  an existing file (or removed code *inside* an existing file, such as `"removed unused imports from
+  src/app.ts"`) marked the surviving file as removed and blocked it as fabricated. Removal detection
+  is now scoped to each path's own clause, and a still-present file that was genuinely claimed to be
+  removed now reports `says \`X\` was removed, but it is still in the project` instead of
+  `is not in the project`.
+- **Stop claim check recognizes committed deletions and renames ([#9](https://github.com/Brainwires/jevwire/issues/9)).**
+  Stage 1 previously consulted only uncommitted `git diff HEAD --name-status`, so mentioning a file
+  deleted in an earlier commit—or the old path of an uncommitted rename—blocked as fabricated.
+  Missing path-shaped references are now checked against git history (`git rev-list -n 1 HEAD --
+  <path>`, bounded per stop), and `gitNameStatus` records the old path of a rename as `D`.
+
+### Added
+
+- **`stop_claims` (`JEV_STOP_CLAIMS`, default `true`):** lets stage-1 deterministic file and
+  identifier checks at Stop be toggled independently of `stop_check` (unfinished-work and
+  verification-ledger checks) and `verify_claims` (stage-2 diff verification).
+
 ## [0.7.3] — 2026-12-04
 
 ### Fixed
