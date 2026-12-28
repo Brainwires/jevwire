@@ -59,10 +59,47 @@ const FILE_REF = new RegExp(
   `(?<![\\w@/.\\\\-])((?:[A-Za-z]:[\\\\/]|\\\\\\\\)?(?:[\\w.-]+[\\\\/])*[\\w-]+\\.(?:${FILE_EXTENSIONS}))(?::(\\d+)(?:-(\\d+))?)?(?![\\w/])`,
   "g",
 );
-const REMOVAL = /\b(removed|deleted|dropped|no longer exists|no longer present)\b/i;
+const REMOVAL_BEFORE =
+  /\b(removed|deleted|dropped|deleting|retired|no longer exists|no longer present|(?:is|are|now)\s+gone)\b/gi;
+const REMOVAL_AFTER =
+  /^\s*(?:is|was|has been|are|were|now)?\s*(?:also\s+)?(?:removed|deleted|dropped|retired|no longer exists|no longer present|gone)\b/i;
+const NON_REMOVAL_VERB =
+  /\b(added|renamed|created|updated|changed|replaced|moved|extracted|introduced|implemented|fixed|wrote|refactored|wired|exported|edited|modified|kept|saved|documented|into)\b/i;
+/** A preposition immediately before a path saying something was removed *inside* it, not the file itself. */
+const INSIDE_PREPOSITION = /\b(?:from|in|inside|within|out of)\s+(?:the\s+)?(?:file\s+)?[`"']?$/i;
 const IDENT_REF = /`([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)(?:\(\))?`/g;
 const CHANGE_VERB =
   /\b(added|removed|deleted|renamed|created|updated|changed|replaced|moved|extracted|introduced|implemented|fixed|wrote|refactored|wired|exported)\b/i;
+
+/**
+ * Does `sentence` claim that the specific file match at `[start, end)` was
+ * removed? Scoped to the path's own clause rather than the whole sentence so a
+ * compound sentence like "deleted the dead config and wrote the retirement into
+ * docs/a.md" does not mark `docs/a.md` as removed, and edits inside an existing
+ * file ("removed unused imports from src/a.ts") do not either.
+ */
+function isRemovalForPath(sentence: string, start: number, end: number): boolean {
+  const before = sentence.slice(0, start);
+  let lastRemovalEnd = -1;
+  REMOVAL_BEFORE.lastIndex = 0;
+  for (let m = REMOVAL_BEFORE.exec(before); m !== null; m = REMOVAL_BEFORE.exec(before)) {
+    lastRemovalEnd = m.index + m[0].length;
+  }
+  if (lastRemovalEnd >= 0) {
+    const between = before.slice(lastRemovalEnd);
+    if (
+      !NON_REMOVAL_VERB.test(between) &&
+      !INSIDE_PREPOSITION.test(between) &&
+      !/[;]|\b(?:but|while|whereas)\b/i.test(between)
+    ) {
+      return true;
+    }
+  }
+
+  const after = sentence.slice(end).replace(/^[`"']/, "");
+  const clauseAfter = after.split(/[,;]|\b(?:and|but|while|whereas)\b/i)[0] ?? "";
+  return REMOVAL_AFTER.test(clauseAfter) && !NON_REMOVAL_VERB.test(clauseAfter);
+}
 
 /** Words that look like identifiers but name nothing in the code. */
 const IDENT_STOPLIST = new Set([
@@ -119,10 +156,12 @@ export function extractClaims(message: string, limits: ExtractLimits = CLAIM_LIM
   const claims: ChangeClaim[] = [];
 
   for (const sentence of sentences(message)) {
-    const removal = REMOVAL.test(sentence);
     const sentenceFiles: string[] = [];
     for (const match of sentence.matchAll(FILE_REF)) {
       const path = match[1] as string;
+      const start = match.index ?? 0;
+      const end = start + match[0].length;
+      const removal = isRemovalForPath(sentence, start, end);
       const ref: FileRef = { path, sentence, removal };
       if (match[2] !== undefined) ref.line = Number(match[2]);
       if (match[3] !== undefined) ref.end_line = Number(match[3]);
@@ -167,6 +206,8 @@ export interface Stage1Context {
   fileExists: (rel: string) => "yes" | "no" | "refused";
   readFile: (rel: string) => { kind: "text"; text: string } | { kind: string };
   nameStatus: Map<string, "A" | "M" | "D" | "R">;
+  /** Project-relative paths known to have existed in git history (committed deletions or renames). */
+  historyPaths?: ReadonlySet<string> | undefined;
   /** `git diff HEAD` text, for identifier presence on `+` lines. */
   diffText: string;
 }
@@ -220,7 +261,10 @@ export function checkReferences(
       return { ...ref, verdict: hasDir ? "fabricated" : "unlocated" };
     }
     // A non-removal reference to a file that is not there and not being deleted.
-    if (exists === "no" && status !== "D") return { ...ref, verdict: hasDir ? "fabricated" : "unlocated" };
+    if (exists === "no" && status !== "D") {
+      if (ctx.historyPaths?.has(ref.path)) return { ...ref, verdict: "removed-ok" };
+      return { ...ref, verdict: hasDir ? "fabricated" : "unlocated" };
+    }
     if (ref.line !== undefined) {
       const read = ctx.readFile(ref.path);
       if (read.kind === "text") {
@@ -285,7 +329,14 @@ export function stopClaimsPolicy(
 
   const fabricatedFiles = stage1.files.filter((f) => f.verdict === "fabricated");
   const fabricatedIdents = stage1.idents.filter((i) => i.verdict === "fabricated");
-  for (const f of fabricatedFiles) items.push({ claim: `\`${f.path}\` is not in the project`, verdict: "fabricated" });
+  for (const f of fabricatedFiles) {
+    items.push({
+      claim: f.removal
+        ? `says \`${f.path}\` was removed, but it is still in the project`
+        : `\`${f.path}\` is not in the project`,
+      verdict: "fabricated",
+    });
+  }
   for (const i of fabricatedIdents) {
     items.push({
       claim: `\`${i.name}\` is not in ${i.file ?? "the changed code"}`,

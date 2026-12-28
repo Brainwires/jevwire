@@ -506,6 +506,7 @@ var HOOK_DEFAULTS = {
   routePrompts: false,
   lint: "advisory",
   lintConventions: true,
+  stopClaims: true,
   verifyClaims: true,
   legacyMarkers: false,
   standingDirectives: 3,
@@ -630,6 +631,7 @@ function loadHookConfig(env = process.env) {
     routePrompts: readBool(env, "route_prompts", HOOK_DEFAULTS.routePrompts, warnings, "JEV_ROUTE_PROMPTS"),
     lint: readLint(env, warnings),
     lintConventions: readBool(env, "lint_conventions", HOOK_DEFAULTS.lintConventions, warnings, "JEV_LINT_CONVENTIONS"),
+    stopClaims: readBool(env, "stop_claims", HOOK_DEFAULTS.stopClaims, warnings, "JEV_STOP_CLAIMS"),
     verifyClaims: readBool(env, "verify_claims", HOOK_DEFAULTS.verifyClaims, warnings, "JEV_VERIFY_CLAIMS"),
     legacyMarkers: readBool(env, "legacy_markers", HOOK_DEFAULTS.legacyMarkers, warnings, "JEV_LEGACY_MARKERS"),
     standingDirectives: Math.floor(
@@ -3805,6 +3807,7 @@ function readSessionConfig(raw, fallback) {
     routePrompts: bool(value.routePrompts, fallback.routePrompts),
     lint: typeof value.lint === "string" && LINT_LEVELS.includes(value.lint) ? value.lint : fallback.lint,
     lintConventions: bool(value.lintConventions, fallback.lintConventions),
+    stopClaims: bool(value.stopClaims, fallback.stopClaims),
     verifyClaims: bool(value.verifyClaims, fallback.verifyClaims),
     legacyMarkers: bool(value.legacyMarkers, fallback.legacyMarkers),
     standingDirectives: Math.floor(num(value.standingDirectives, fallback.standingDirectives, 0, MAX_STANDING_DIRECTIVES)),
@@ -4987,10 +4990,21 @@ async function gitNameStatus(cwd, limits = WORKSPACE_LIMITS) {
     if (code === void 0 || code === "") continue;
     const letter = code[0];
     if (letter !== "A" && letter !== "M" && letter !== "D" && letter !== "R") continue;
-    const path = letter === "R" ? parts[2] : parts[1];
-    if (path !== void 0 && path !== "") map.set(path, letter);
+    if (letter === "R") {
+      if (parts[1] !== void 0 && parts[1] !== "") map.set(parts[1], "D");
+      if (parts[2] !== void 0 && parts[2] !== "") map.set(parts[2], "R");
+    } else if (parts[1] !== void 0 && parts[1] !== "") {
+      map.set(parts[1], letter);
+    }
   }
   return map;
+}
+async function gitPathExistedInHistory(cwd, rel, limits = WORKSPACE_LIMITS) {
+  if (isSensitivePath(rel)) return false;
+  const { ok } = insideCwd(cwd, rel);
+  if (!ok) return false;
+  const out = await git(cwd, ["rev-list", "-n", "1", "HEAD", "--", rel], limits);
+  return out !== void 0 && out.trim() !== "";
 }
 
 // src/hooks/conventions.ts
@@ -6782,9 +6796,29 @@ var FILE_REF = new RegExp(
   `(?<![\\w@/.\\\\-])((?:[A-Za-z]:[\\\\/]|\\\\\\\\)?(?:[\\w.-]+[\\\\/])*[\\w-]+\\.(?:${FILE_EXTENSIONS}))(?::(\\d+)(?:-(\\d+))?)?(?![\\w/])`,
   "g"
 );
-var REMOVAL = /\b(removed|deleted|dropped|no longer exists|no longer present)\b/i;
+var REMOVAL_BEFORE = /\b(removed|deleted|dropped|deleting|retired|no longer exists|no longer present|(?:is|are|now)\s+gone)\b/gi;
+var REMOVAL_AFTER = /^\s*(?:is|was|has been|are|were|now)?\s*(?:also\s+)?(?:removed|deleted|dropped|retired|no longer exists|no longer present|gone)\b/i;
+var NON_REMOVAL_VERB = /\b(added|renamed|created|updated|changed|replaced|moved|extracted|introduced|implemented|fixed|wrote|refactored|wired|exported|edited|modified|kept|saved|documented|into)\b/i;
+var INSIDE_PREPOSITION = /\b(?:from|in|inside|within|out of)\s+(?:the\s+)?(?:file\s+)?[`"']?$/i;
 var IDENT_REF = /`([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)(?:\(\))?`/g;
 var CHANGE_VERB = /\b(added|removed|deleted|renamed|created|updated|changed|replaced|moved|extracted|introduced|implemented|fixed|wrote|refactored|wired|exported)\b/i;
+function isRemovalForPath(sentence, start, end) {
+  const before = sentence.slice(0, start);
+  let lastRemovalEnd = -1;
+  REMOVAL_BEFORE.lastIndex = 0;
+  for (let m = REMOVAL_BEFORE.exec(before); m !== null; m = REMOVAL_BEFORE.exec(before)) {
+    lastRemovalEnd = m.index + m[0].length;
+  }
+  if (lastRemovalEnd >= 0) {
+    const between = before.slice(lastRemovalEnd);
+    if (!NON_REMOVAL_VERB.test(between) && !INSIDE_PREPOSITION.test(between) && !/[;]|\b(?:but|while|whereas)\b/i.test(between)) {
+      return true;
+    }
+  }
+  const after = sentence.slice(end).replace(/^[`"']/, "");
+  const clauseAfter = after.split(/[,;]|\b(?:and|but|while|whereas)\b/i)[0] ?? "";
+  return REMOVAL_AFTER.test(clauseAfter) && !NON_REMOVAL_VERB.test(clauseAfter);
+}
 var IDENT_STOPLIST = /* @__PURE__ */ new Set([
   "npm",
   "git",
@@ -6824,10 +6858,12 @@ function extractClaims(message, limits = CLAIM_LIMITS) {
   const idents = [];
   const claims = [];
   for (const sentence of sentences(message)) {
-    const removal = REMOVAL.test(sentence);
     const sentenceFiles = [];
     for (const match of sentence.matchAll(FILE_REF)) {
       const path = match[1];
+      const start = match.index ?? 0;
+      const end = start + match[0].length;
+      const removal = isRemovalForPath(sentence, start, end);
       const ref = { path, sentence, removal };
       if (match[2] !== void 0) ref.line = Number(match[2]);
       if (match[3] !== void 0) ref.end_line = Number(match[3]);
@@ -6870,7 +6906,10 @@ function checkReferences(extracted, ctx) {
       if (status === "D" || exists === "no") return { ...ref, verdict: "removed-ok" };
       return { ...ref, verdict: hasDir ? "fabricated" : "unlocated" };
     }
-    if (exists === "no" && status !== "D") return { ...ref, verdict: hasDir ? "fabricated" : "unlocated" };
+    if (exists === "no" && status !== "D") {
+      if (ctx.historyPaths?.has(ref.path)) return { ...ref, verdict: "removed-ok" };
+      return { ...ref, verdict: hasDir ? "fabricated" : "unlocated" };
+    }
     if (ref.line !== void 0) {
       const read2 = ctx.readFile(ref.path);
       if (read2.kind === "text") {
@@ -6897,7 +6936,12 @@ function stopClaimsPolicy(stage1, verified, auto) {
   const items = [];
   const fabricatedFiles = stage1.files.filter((f) => f.verdict === "fabricated");
   const fabricatedIdents = stage1.idents.filter((i) => i.verdict === "fabricated");
-  for (const f of fabricatedFiles) items.push({ claim: `\`${f.path}\` is not in the project`, verdict: "fabricated" });
+  for (const f of fabricatedFiles) {
+    items.push({
+      claim: f.removal ? `says \`${f.path}\` was removed, but it is still in the project` : `\`${f.path}\` is not in the project`,
+      verdict: "fabricated"
+    });
+  }
   for (const i of fabricatedIdents) {
     items.push({
       claim: `\`${i.name}\` is not in ${i.file ?? "the changed code"}`,
@@ -6930,6 +6974,7 @@ function stopClaimsPolicy(stage1, verified, auto) {
 // src/hooks/handlers/stop.ts
 var MAX_CLAIM_PIECES = 2;
 var MAX_VERIFIED_CLAIMS = 20;
+var MAX_HISTORY_PROBES = 10;
 var MIN_MESSAGE_CHARS = 40;
 var MAX_MESSAGE_CHARS = 6e3;
 var MAX_REQUEST_CHARS = 4e3;
@@ -7159,16 +7204,52 @@ async function handleStop(input, deps) {
     });
     let claimsPolicy;
     let claimsTimedOut = false;
-    const extracted = cwd === void 0 ? void 0 : extractClaims(message);
+    const checkClaimsEnabled = config.stopClaims || config.verifyClaims;
+    const extracted = cwd === void 0 || !checkClaimsEnabled ? void 0 : extractClaims(message);
     if (cwd !== void 0 && extracted !== void 0 && (extracted.files.length > 0 || extracted.idents.length > 0)) {
       try {
-        const [nameStatus, headDiff] = await Promise.all([gitNameStatus(cwd), gitDiffHead(cwd)]);
-        const stage1 = checkReferences(extracted, {
-          fileExists: (rel) => projectFileExists(cwd, rel),
-          readFile: (rel) => readProjectFile(cwd, rel),
-          nameStatus,
-          diffText: headDiff?.text ?? ""
-        });
+        const [nameStatus, headDiff] = await Promise.all([
+          config.stopClaims ? gitNameStatus(cwd) : Promise.resolve(/* @__PURE__ */ new Map()),
+          gitDiffHead(cwd)
+        ]);
+        let stage1 = { files: [], idents: [] };
+        if (config.stopClaims) {
+          const existsCache = /* @__PURE__ */ new Map();
+          const fileExists = (rel) => {
+            const cached = existsCache.get(rel);
+            if (cached !== void 0) return cached;
+            const res = projectFileExists(cwd, rel);
+            existsCache.set(rel, res);
+            return res;
+          };
+          const missingCandidates = [];
+          const seenMissing = /* @__PURE__ */ new Set();
+          for (const ref of extracted.files) {
+            if (missingCandidates.length >= MAX_HISTORY_PROBES) break;
+            if (ref.removal || !isProjectRelative(ref.path) || !ref.path.includes("/")) continue;
+            if (seenMissing.has(ref.path) || nameStatus.get(ref.path) === "D") continue;
+            if (fileExists(ref.path) === "no") {
+              seenMissing.add(ref.path);
+              missingCandidates.push(ref.path);
+            }
+          }
+          const historyPaths = /* @__PURE__ */ new Set();
+          if (missingCandidates.length > 0) {
+            const found = await Promise.all(
+              missingCandidates.map(async (rel) => await gitPathExistedInHistory(cwd, rel) ? rel : void 0)
+            );
+            for (const rel of found) {
+              if (rel !== void 0) historyPaths.add(rel);
+            }
+          }
+          stage1 = checkReferences(extracted, {
+            fileExists,
+            readFile: (rel) => readProjectFile(cwd, rel),
+            nameStatus,
+            historyPaths,
+            diffText: headDiff?.text ?? ""
+          });
+        }
         let verifiedClaims;
         if (config.verifyClaims && extracted.claims.length > 0 && headDiff !== void 0) {
           try {

@@ -81,7 +81,9 @@ export interface HookConfig {
   lint: LintLevel;
   /** Ask one Noul per extracted CLAUDE.md convention line. */
   lintConventions: boolean;
-  /** The model half of the Stop claim check (git diff HEAD). Stage 1 is free. */
+  /** Stage 1 of the Stop claim check: file and identifier checks in code. */
+  stopClaims: boolean;
+  /** The model half of the Stop claim check (git diff HEAD). */
   verifyClaims: boolean;
   autoThreshold: number;
   reviewThreshold: number;
@@ -151,6 +153,7 @@ export const HOOK_DEFAULTS = {
   routePrompts: false,
   lint: "advisory" as LintLevel,
   lintConventions: true,
+  stopClaims: true,
   verifyClaims: true,
   legacyMarkers: false,
   standingDirectives: 3,
@@ -315,6 +318,7 @@ export function loadHookConfig(env: Env = process.env): HookConfig {
     routePrompts: readBool(env, "route_prompts", HOOK_DEFAULTS.routePrompts, warnings, "JEV_ROUTE_PROMPTS"),
     lint: readLint(env, warnings),
     lintConventions: readBool(env, "lint_conventions", HOOK_DEFAULTS.lintConventions, warnings, "JEV_LINT_CONVENTIONS"),
+    stopClaims: readBool(env, "stop_claims", HOOK_DEFAULTS.stopClaims, warnings, "JEV_STOP_CLAIMS"),
     verifyClaims: readBool(env, "verify_claims", HOOK_DEFAULTS.verifyClaims, warnings, "JEV_VERIFY_CLAIMS"),
     legacyMarkers: readBool(env, "legacy_markers", HOOK_DEFAULTS.legacyMarkers, warnings, "JEV_LEGACY_MARKERS"),
     standingDirectives: Math.floor(

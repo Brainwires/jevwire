@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -116,5 +116,96 @@ describe("handleStop with claim verification", () => {
     expect(output?.reason).toContain("src/ghost.ts");
     // Only the stop request went to the model; stage 2 verify never ran.
     expect((deps.model as FakeModel).calls).toHaveLength(1);
+  });
+
+  it("does not block when a removal verb governs another object in a compound sentence (issue #9 case 1)", async () => {
+    const g = (...args: string[]): void => {
+      execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+    };
+    mkdirSync(join(repo, "docs", "operations"), { recursive: true });
+    writeFileSync(join(repo, "docs", "operations", "agent-relay.md"), "# Agent Relay\n");
+    g("add", "-A");
+    g("commit", "-q", "-m", "add runbook doc");
+
+    const deps = makeDeps(dataDir, { model: passingStopModel(), config: { verifyClaims: false } });
+    deps.store.updateSession("s1", (s) => ({ ...s, prompts: ["retire the dead config"] }));
+
+    const output = await handleStop(
+      input(
+        repo,
+        "Repo: deleted the dead config, its tests and the Anti-Gravity runbook, and wrote the retirement into `docs/operations/agent-relay.md`.",
+      ),
+      deps,
+    );
+    expect(output).toBeUndefined();
+  });
+
+  it("does not block when mentioning a file deleted in an earlier commit (issue #9 case 2)", async () => {
+    const g = (...args: string[]): void => {
+      execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+    };
+    mkdirSync(join(repo, "tests"), { recursive: true });
+    const oldTest = join(repo, "tests", "test_agent_relay_antigravity_node.py");
+    writeFileSync(oldTest, "def test_old(): pass\n");
+    g("add", "-A");
+    g("commit", "-q", "-m", "add old test");
+    rmSync(oldTest);
+    g("add", "-A");
+    g("commit", "-q", "-m", "delete old test");
+
+    const deps = makeDeps(dataDir, { model: passingStopModel(), config: { verifyClaims: false } });
+    deps.store.updateSession("s1", (s) => ({ ...s, prompts: ["report the test failure cleanup"] }));
+
+    const output = await handleStop(
+      input(
+        repo,
+        "3 tests failed out of 4,296, all in `tests/test_agent_relay_antigravity_node.py`. The old test file is gone, and the suite now passes.",
+      ),
+      deps,
+    );
+    expect(output).toBeUndefined();
+
+    // A genuinely invented path still blocks.
+    const fabricated = await handleStop(
+      input(repo, "Done. Also updated `src/never_existed.ts` for good measure."),
+      deps,
+    );
+    expect(fabricated?.decision).toBe("block");
+    expect(fabricated?.reason).toContain("src/never_existed.ts");
+  });
+
+  it("does not block when mentioning the old path of an uncommitted rename", async () => {
+    const g = (...args: string[]): void => {
+      execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+    };
+    mkdirSync(join(repo, "src"), { recursive: true });
+    writeFileSync(join(repo, "src", "old.ts"), "export const x = 1;\n");
+    g("add", "-A");
+    g("commit", "-q", "-m", "add old");
+    renameSync(join(repo, "src", "old.ts"), join(repo, "src", "new.ts"));
+    g("add", "-A");
+
+    const deps = makeDeps(dataDir, { model: passingStopModel(), config: { verifyClaims: false } });
+    deps.store.updateSession("s1", (s) => ({ ...s, prompts: ["rename src/old.ts"] }));
+
+    const output = await handleStop(
+      input(repo, "Done. Renamed src/old.ts to src/new.ts and updated imports."),
+      deps,
+    );
+    expect(output).toBeUndefined();
+  });
+
+  it("skips stage-1 claim blocks when stop_claims is off", async () => {
+    const deps = makeDeps(dataDir, {
+      model: passingStopModel(),
+      config: { stopClaims: false, verifyClaims: false },
+    });
+    deps.store.updateSession("s1", (s) => ({ ...s, prompts: ["add a parser module"] }));
+
+    const output = await handleStop(
+      input(repo, "Done. I created src/never_existed.ts with the new parser."),
+      deps,
+    );
+    expect(output).toBeUndefined();
   });
 });

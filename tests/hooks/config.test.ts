@@ -17,6 +17,7 @@ describe("loadHookConfig", () => {
     expect(config.gate).toBe("advisory");
     expect(config.askOnTrip).toBe(false);
     expect(config.stopCheck).toBe(true);
+    expect(config.stopClaims).toBe(true);
     expect(config.screenResults).toBe(true);
     expect(config.routePrompts).toBe(false);
     expect(config.autoThreshold).toBe(0.85);

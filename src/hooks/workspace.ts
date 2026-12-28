@@ -201,9 +201,30 @@ export async function gitNameStatus(
     if (code === undefined || code === "") continue;
     const letter = code[0] as string;
     if (letter !== "A" && letter !== "M" && letter !== "D" && letter !== "R") continue;
-    // A rename is "R100\told\tnew"; the new path is what exists now.
-    const path = letter === "R" ? parts[2] : parts[1];
-    if (path !== undefined && path !== "") map.set(path, letter);
+    if (letter === "R") {
+      // A rename is "R100\told\tnew": the old path is gone and the new path exists.
+      if (parts[1] !== undefined && parts[1] !== "") map.set(parts[1], "D");
+      if (parts[2] !== undefined && parts[2] !== "") map.set(parts[2], "R");
+    } else if (parts[1] !== undefined && parts[1] !== "") {
+      map.set(parts[1], letter);
+    }
   }
   return map;
+}
+
+/**
+ * Did `rel` ever exist in git history (for instance, deleted or renamed in an
+ * earlier commit)? Returns false outside a repository, on timeout/error, or
+ * for sensitive/out-of-tree paths.
+ */
+export async function gitPathExistedInHistory(
+  cwd: string,
+  rel: string,
+  limits: WorkspaceLimits = WORKSPACE_LIMITS,
+): Promise<boolean> {
+  if (isSensitivePath(rel)) return false;
+  const { ok } = insideCwd(cwd, rel);
+  if (!ok) return false;
+  const out = await git(cwd, ["rev-list", "-n", "1", "HEAD", "--", rel], limits);
+  return out !== undefined && out.trim() !== "";
 }

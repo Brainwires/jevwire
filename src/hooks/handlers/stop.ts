@@ -13,18 +13,20 @@
 
 import type { NoulAnswer, Question } from "../../decision/types.js";
 import { runVerifyCore, type ClaimResult } from "../../tools/verify-core.js";
-import { checkReferences, extractClaims, stopClaimsPolicy, type StopClaimsResult } from "../claims.js";
+import { checkReferences, extractClaims, isProjectRelative, stopClaimsPolicy, type StopClaimsResult } from "../claims.js";
 import { redactAndClamp } from "../redact.js";
 import { modelCost } from "../store.js";
 import { EMPTY_LEDGER, verificationPolicy } from "../verification.js";
 import type { Deps, HookInput, HookOutput } from "../types.js";
 import { claimsBlockText } from "../wording.js";
-import { gitDiffHead, gitNameStatus, projectFileExists, readProjectFile } from "../workspace.js";
+import { gitDiffHead, gitNameStatus, gitPathExistedInHistory, projectFileExists, readProjectFile } from "../workspace.js";
 
 /** Evidence pieces the Stop verify is allowed, for its time budget. */
 const MAX_CLAIM_PIECES = 2;
 /** Change sentences verified against the diff, per stop. */
 const MAX_VERIFIED_CLAIMS = 20;
+/** Most missing paths probed in git history per stop, to bound git spawns. */
+const MAX_HISTORY_PROBES = 10;
 
 /** Below this, the message is an acknowledgement, not a report. */
 export const MIN_MESSAGE_CHARS = 40;
@@ -339,19 +341,57 @@ export async function handleStop(input: HookInput, deps: Deps): Promise<HookOutp
 
     let claimsPolicy: StopClaimsResult | undefined;
     let claimsTimedOut = false;
-    const extracted = cwd === undefined ? undefined : extractClaims(message);
+    const checkClaimsEnabled = config.stopClaims || config.verifyClaims;
+    const extracted = cwd === undefined || !checkClaimsEnabled ? undefined : extractClaims(message);
     // Only touch the workspace when the message actually names a file or an
     // identifier: a message with nothing to check has nothing to verify, and
     // skipping the git reads keeps the common case free.
     if (cwd !== undefined && extracted !== undefined && (extracted.files.length > 0 || extracted.idents.length > 0)) {
       try {
-        const [nameStatus, headDiff] = await Promise.all([gitNameStatus(cwd), gitDiffHead(cwd)]);
-        const stage1 = checkReferences(extracted, {
-          fileExists: (rel) => projectFileExists(cwd, rel),
-          readFile: (rel) => readProjectFile(cwd, rel),
-          nameStatus,
-          diffText: headDiff?.text ?? "",
-        });
+        const [nameStatus, headDiff] = await Promise.all([
+          config.stopClaims ? gitNameStatus(cwd) : Promise.resolve(new Map<string, "A" | "M" | "D" | "R">()),
+          gitDiffHead(cwd),
+        ]);
+        let stage1: ReturnType<typeof checkReferences> = { files: [], idents: [] };
+        if (config.stopClaims) {
+          const existsCache = new Map<string, "yes" | "no" | "refused">();
+          const fileExists = (rel: string): "yes" | "no" | "refused" => {
+            const cached = existsCache.get(rel);
+            if (cached !== undefined) return cached;
+            const res = projectFileExists(cwd, rel);
+            existsCache.set(rel, res);
+            return res;
+          };
+          // Before marking a missing path as fabricated, check whether it
+          // existed in git history (e.g. deleted or renamed in an earlier commit).
+          const missingCandidates: string[] = [];
+          const seenMissing = new Set<string>();
+          for (const ref of extracted.files) {
+            if (missingCandidates.length >= MAX_HISTORY_PROBES) break;
+            if (ref.removal || !isProjectRelative(ref.path) || !ref.path.includes("/")) continue;
+            if (seenMissing.has(ref.path) || nameStatus.get(ref.path) === "D") continue;
+            if (fileExists(ref.path) === "no") {
+              seenMissing.add(ref.path);
+              missingCandidates.push(ref.path);
+            }
+          }
+          const historyPaths = new Set<string>();
+          if (missingCandidates.length > 0) {
+            const found = await Promise.all(
+              missingCandidates.map(async (rel) => ((await gitPathExistedInHistory(cwd, rel)) ? rel : undefined)),
+            );
+            for (const rel of found) {
+              if (rel !== undefined) historyPaths.add(rel);
+            }
+          }
+          stage1 = checkReferences(extracted, {
+            fileExists,
+            readFile: (rel) => readProjectFile(cwd, rel),
+            nameStatus,
+            historyPaths,
+            diffText: headDiff?.text ?? "",
+          });
+        }
         let verifiedClaims: ClaimResult[] | undefined;
         if (config.verifyClaims && extracted.claims.length > 0 && headDiff !== undefined) {
           try {

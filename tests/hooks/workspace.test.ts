@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -7,6 +7,7 @@ import {
   clampDiff,
   gitDiffHead,
   gitNameStatus,
+  gitPathExistedInHistory,
   gitStagedDiff,
   WORKSPACE_LIMITS,
   projectFileExists,
@@ -146,5 +147,42 @@ describe("git readers", () => {
     // A brand-new untracked file is not in `git diff HEAD` until added.
     g("add", "src/new.ts");
     expect((await gitNameStatus(root, L)).get("src/new.ts")).toBe("A");
+  });
+
+  it("records the old path as D and the new path as R on a rename", async () => {
+    const g = (...args: string[]): void => {
+      execFileSync("git", args, { cwd: root, stdio: "ignore" });
+    };
+    g("init", "-q");
+    g("config", "user.email", "t@example.com");
+    g("config", "user.name", "t");
+    g("add", "src/app.ts");
+    g("commit", "-q", "-m", "init");
+    renameSync(join(root, "src", "app.ts"), join(root, "src", "renamed.ts"));
+    g("add", "-A");
+
+    const status = await gitNameStatus(root, L);
+    expect(status.get("src/app.ts")).toBe("D");
+    expect(status.get("src/renamed.ts")).toBe("R");
+  });
+
+  it("detects paths that existed in git history after a committed deletion", async () => {
+    const g = (...args: string[]): void => {
+      execFileSync("git", args, { cwd: root, stdio: "ignore" });
+    };
+    g("init", "-q");
+    g("config", "user.email", "t@example.com");
+    g("config", "user.name", "t");
+    writeFileSync(join(root, "src", "gone.ts"), "export const gone = true;\n");
+    g("add", "-A");
+    g("commit", "-q", "-m", "add gone");
+    rmSync(join(root, "src", "gone.ts"));
+    g("add", "-A");
+    g("commit", "-q", "-m", "delete gone");
+
+    expect(await gitPathExistedInHistory(root, "src/gone.ts", L)).toBe(true);
+    expect(await gitPathExistedInHistory(root, "src/never_existed.ts", L)).toBe(false);
+    expect(await gitPathExistedInHistory(root, ".env", L)).toBe(false);
+    expect(await gitPathExistedInHistory(root, "../elsewhere/secret.txt", L)).toBe(false);
   });
 });

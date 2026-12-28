@@ -98,6 +98,7 @@ export function readSessionConfig(raw: unknown, fallback: SessionConfig): Sessio
         ? (value.lint as LintLevel)
         : fallback.lint,
     lintConventions: bool(value.lintConventions, fallback.lintConventions),
+    stopClaims: bool(value.stopClaims, fallback.stopClaims),
     verifyClaims: bool(value.verifyClaims, fallback.verifyClaims),
     legacyMarkers: bool(value.legacyMarkers, fallback.legacyMarkers),
     standingDirectives: Math.floor(num(value.standingDirectives, fallback.standingDirectives, 0, MAX_STANDING_DIRECTIVES)),

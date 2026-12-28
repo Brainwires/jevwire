@@ -29324,6 +29324,7 @@ var HOOK_DEFAULTS = {
   routePrompts: false,
   lint: "advisory",
   lintConventions: true,
+  stopClaims: true,
   verifyClaims: true,
   legacyMarkers: false,
   standingDirectives: 3,
@@ -29448,6 +29449,7 @@ function loadHookConfig(env = process.env) {
     routePrompts: readBool(env, "route_prompts", HOOK_DEFAULTS.routePrompts, warnings, "JEV_ROUTE_PROMPTS"),
     lint: readLint(env, warnings),
     lintConventions: readBool(env, "lint_conventions", HOOK_DEFAULTS.lintConventions, warnings, "JEV_LINT_CONVENTIONS"),
+    stopClaims: readBool(env, "stop_claims", HOOK_DEFAULTS.stopClaims, warnings, "JEV_STOP_CLAIMS"),
     verifyClaims: readBool(env, "verify_claims", HOOK_DEFAULTS.verifyClaims, warnings, "JEV_VERIFY_CLAIMS"),
     legacyMarkers: readBool(env, "legacy_markers", HOOK_DEFAULTS.legacyMarkers, warnings, "JEV_LEGACY_MARKERS"),
     standingDirectives: Math.floor(

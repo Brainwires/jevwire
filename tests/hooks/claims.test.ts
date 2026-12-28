@@ -64,6 +64,33 @@ describe("extractClaims", () => {
     const out = extractClaims("Added `retryWithBackoff` for transient failures. The implementation is in src/client.ts.");
     expect(out.idents[0]?.file).toBe("src/client.ts");
   });
+
+  it("scopes removal to the path's own clause rather than the whole sentence", () => {
+    const compound = extractClaims(
+      "Repo: deleted the dead config, its tests and the Anti-Gravity runbook, and wrote the retirement into `docs/operations/agent-relay.md`.",
+    );
+    expect(compound.files).toHaveLength(1);
+    expect(compound.files[0]?.path).toBe("docs/operations/agent-relay.md");
+    expect(compound.files[0]?.removal).toBe(false);
+
+    const insideEdit = extractClaims("Removed unused imports from src/app.ts and deleted dead code in src/util.ts.");
+    expect(insideEdit.files.map((f) => [f.path, f.removal])).toEqual([
+      ["src/app.ts", false],
+      ["src/util.ts", false],
+    ]);
+
+    const mixedClauses = extractClaims("Updated src/kept.ts, and src/old.ts is gone.");
+    expect(mixedClauses.files.map((f) => [f.path, f.removal])).toEqual([
+      ["src/kept.ts", false],
+      ["src/old.ts", true],
+    ]);
+
+    const multiDelete = extractClaims("Deleted src/a.ts and src/b.ts.");
+    expect(multiDelete.files.map((f) => [f.path, f.removal])).toEqual([
+      ["src/a.ts", true],
+      ["src/b.ts", true],
+    ]);
+  });
 });
 
 function context(overrides: Partial<Stage1Context>): Stage1Context {
@@ -94,8 +121,22 @@ describe("checkReferences (stage 1)", () => {
 
   it("flags a removal claim about a file that is still present and untouched", () => {
     const extracted = extractClaims("Removed src/here.ts.");
-    const { files } = checkReferences(extracted, context({ fileExists: () => "yes", nameStatus: new Map() }));
-    expect(files[0]!.verdict).toBe("fabricated");
+    const stage1 = checkReferences(extracted, context({ fileExists: () => "yes", nameStatus: new Map() }));
+    expect(stage1.files[0]!.verdict).toBe("fabricated");
+
+    const result = stopClaimsPolicy(stage1, undefined, 0.85);
+    expect(result.block).toBe(true);
+    expect(result.items[0]!.claim).toBe("says `src/here.ts` was removed, but it is still in the project");
+  });
+
+  it("accepts a missing file that existed in git history", () => {
+    const extracted = extractClaims("3 tests failed in tests/test_old.py.");
+    const stage1 = checkReferences(
+      extracted,
+      context({ fileExists: () => "no", historyPaths: new Set(["tests/test_old.py"]) }),
+    );
+    expect(stage1.files[0]!.verdict).toBe("removed-ok");
+    expect(stopClaimsPolicy(stage1, undefined, 0.85).block).toBe(false);
   });
 
   it("marks an identifier that is in neither the file nor the diff as fabricated", () => {

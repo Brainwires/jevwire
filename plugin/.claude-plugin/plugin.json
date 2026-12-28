@@ -127,10 +127,16 @@
       "min": 0,
       "max": 10
     },
+    "stop_claims": {
+      "type": "boolean",
+      "title": "Check named files and identifiers at Stop",
+      "description": "Stage 1 of the Stop claim check: verify that files and identifiers named in the final message exist in the project (or git history for deleted files). Runs locally in code; turn off to keep the unfinished-work and verification-ledger checks without stage-1 claim blocks.",
+      "default": true
+    },
     "verify_claims": {
       "type": "boolean",
       "title": "Verify the final message's claims",
-      "description": "At Stop, when the final message names a file, identifier or change, check it against git diff HEAD. The file/identifier checks run in code regardless; this toggles only the model reading the diff.",
+      "description": "Stage 2 of the Stop claim check: when the final message names a file, identifier or change, check it against git diff HEAD with the model. Toggles only the model check; stage-1 file/identifier checks are controlled by stop_claims.",
       "default": true
     }
   },
@@ -156,6 +162,7 @@
         "CLAUDE_PLUGIN_OPTION_MODEL": "${user_config.model}",
         "CLAUDE_PLUGIN_OPTION_LINT": "${user_config.lint}",
         "CLAUDE_PLUGIN_OPTION_LINT_CONVENTIONS": "${user_config.lint_conventions}",
+        "CLAUDE_PLUGIN_OPTION_STOP_CLAIMS": "${user_config.stop_claims}",
         "CLAUDE_PLUGIN_OPTION_VERIFY_CLAIMS": "${user_config.verify_claims}",
         "CLAUDE_PLUGIN_OPTION_LEGACY_MARKERS": "${user_config.legacy_markers}",
         "CLAUDE_PLUGIN_OPTION_STANDING_DIRECTIVES": "${user_config.standing_directives}"
